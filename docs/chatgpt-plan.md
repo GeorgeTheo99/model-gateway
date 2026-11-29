@@ -78,6 +78,27 @@ return 400. Each request is translated to the plan's Responses API:
 
 - **Request shape.** Every request is sent with `store: false` and `stream: true`, with the full
   history in `input`.
+- **Transport and prompt caching** (`src/chatgpt_ws.py`). Over HTTP each request reaches an
+  arbitrary OpenAI machine, so a conversation's prompt is almost never in the cache there (16
+  identical 36k-token requests read 0 cached tokens, with or without `prompt_cache_key`,
+  2026-11-29). Requests therefore go over pooled WebSocket connections
+  (`OpenAI-Beta: responses_websockets=2026-02-06`), where a conversation's next turn read 99% of
+  its prompt from the cache.
+  - **Which connection.** A conversation is its `prompt_cache_key`, or else its `instructions`
+    and first input item, for the token in use. It reuses its idle connections. A connection
+    carries one response at a time, so a concurrent request opens another.
+  - **Lifetime.** A connection closes after 15 minutes idle or 50 minutes open. At most 32 stay
+    idle, oldest closed first. A response the client abandons closes its connection.
+  - **Same API.** The full history is sent each time, never `previous_response_id`, so a lost
+    connection costs only its cache. A request refused with an `error` event is sent over HTTP,
+    where the usual retry, token refresh and status rules apply. So is one whose connection fails
+    before its first event; an idle connection the server closed is first replaced once. After a
+    new connection fails, requests use HTTP for 5 minutes.
+  - **Turning it off.** `MODEL_GATEWAY_CHATGPT_WEBSOCKET=0` keeps every request on HTTP. The
+    OpenAI key route stays on HTTP, where its cache works.
+  - **The key elsewhere.** On Chat Completions, `prompt_cache_key` reaches only OpenAI and
+    OpenRouter upstreams; it is dropped for the others, which may refuse a field they don't know,
+    so a client can send it for every model.
 - **System prompts.** Leading system messages become `instructions`; later ones become developer
   messages.
 - **Tools.** Function tools are grouped in one namespace (`app`), and calls carry it. Hosted tools

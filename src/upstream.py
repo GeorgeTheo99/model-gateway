@@ -23,6 +23,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import Request
 
+from src import chatgpt_ws
 from src.circuit import (
     is_tripped,
     probe_done,
@@ -402,13 +403,18 @@ async def _retry_send_stream(
         while attempt < max_attempts:
             await _raise_if_disconnected(request)
             try:
-                resp = await client.send(
-                    client.build_request(
-                        "POST", endpoint, json=json, headers=headers,
-                        timeout=_pool_timeout(client) if fast_failover else client.timeout,
-                    ),
-                    stream=True,
-                )
+                resp = None
+                if provider == _CHATGPT_PROVIDER:
+                    # Pooled WebSocket for prompt caching (src/chatgpt_ws.py); None means HTTP.
+                    resp = await chatgpt_ws.open_stream(endpoint, json, headers, read_timeout=client.timeout.read)
+                if resp is None:
+                    resp = await client.send(
+                        client.build_request(
+                            "POST", endpoint, json=json, headers=headers,
+                            timeout=_pool_timeout(client) if fast_failover else client.timeout,
+                        ),
+                        stream=True,
+                    )
             except Exception as exc:
                 if circuit and probe_request:
                     probe_done(circuit, success=False)

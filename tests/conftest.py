@@ -66,6 +66,13 @@ def _no_real_upstreams(monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse_async)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: refuse(request))
+    # The ChatGPT plan's WebSocket transport is off: plan tests run over httpx.MockTransport,
+    # and tests/test_chatgpt_ws.py turns it on with a fake connection.
+    from src import chatgpt_ws
+
+    monkeypatch.setattr(chatgpt_ws, "ENABLED", False)
+    monkeypatch.setattr(chatgpt_ws, "_idle", {})
+    monkeypatch.setattr(chatgpt_ws, "_unavailable_until", 0.0)
     yield
     assert not attempts, f"test attempted real upstream requests: {attempts}"
 

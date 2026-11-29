@@ -688,6 +688,16 @@ def _is_openrouter_gemini(info) -> bool:
     return info.provider == "openrouter" and info.provider_model_id.startswith("google/gemini")
 
 
+# Chat Completions upstreams that use prompt_cache_key; any other may refuse a field it doesn't
+# know, so it is dropped for them (the ChatGPT plan reads it earlier, in src/chatgpt_ws.py).
+_PROMPT_CACHE_KEY_PROVIDERS = frozenset({"openai", "openrouter"})
+
+
+def _drop_unused_prompt_cache_key(req: dict, info) -> None:
+    if catalog.canonical_provider(getattr(info, "provider", "")) not in _PROMPT_CACHE_KEY_PROVIDERS:
+        req.pop("prompt_cache_key", None)
+
+
 def _strip_fireworks_unsupported_message_fields(req: dict, info) -> None:
     """Remove OpenAI/Pi metadata that Fireworks rejects as extra inputs."""
     if getattr(info, "provider", "") != "fireworks":
@@ -3143,6 +3153,7 @@ async def _serve_responses(request: Request, body: dict, model: str):
     if quirk_error:
         return _error_openai(400, "invalid_request_error", quirk_error)
     _strip_fireworks_unsupported_message_fields(chat_req, info)
+    _drop_unused_prompt_cache_key(chat_req, info)
     _compress_fireworks_inline_images(chat_req, info)
     if _is_openrouter_gemini(info):
         _enable_openrouter_gemini_prompt_cache(chat_req)
@@ -3517,6 +3528,7 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
     if quirk_error:
         return _error_openai(400, "invalid_request_error", quirk_error)
     _strip_fireworks_unsupported_message_fields(body, info)
+    _drop_unused_prompt_cache_key(body, info)
     _compress_fireworks_inline_images(body, info)
     if _is_openrouter_gemini(info):
         _enable_openrouter_gemini_prompt_cache(body)
@@ -4262,6 +4274,7 @@ async def messages(request: Request):
     if quirk_error:
         return _error(400, "invalid_request_error", quirk_error)
     _strip_fireworks_unsupported_message_fields(openai_req, info)
+    _drop_unused_prompt_cache_key(openai_req, info)
     _compress_fireworks_inline_images(openai_req, info)
     if _is_openrouter_gemini(info):
         _enable_openrouter_gemini_prompt_cache(openai_req)

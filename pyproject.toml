@@ -11,6 +11,7 @@ dependencies = [
     "pillow>=11.0",
     "pyyaml>=6.0",
     "python-multipart>=0.0.20",
+    "websockets>=15.0",
 ]
 
 [tool.pytest.ini_options]
