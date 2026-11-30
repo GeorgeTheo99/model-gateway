@@ -37,6 +37,10 @@ def apply_openrouter_routing(request: dict, quirks) -> None:
     if "openrouter_fireworks_only" in quirks:
         # Only Fireworks may serve the model, never another host.
         routing.update(only=["fireworks"], allow_fallbacks=False)
+    if "openrouter_ai_studio_flex" in quirks:
+        # Only Google AI Studio's flex tier may serve it: half price, best effort, and Google
+        # keeps prompts for abuse monitoring, so it is never a zero-data-retention route.
+        routing.update(only=["google-ai-studio/flex"], allow_fallbacks=False)
     if routing:
         current = request.get("provider")
         request["provider"] = {**(current if isinstance(current, dict) else {}), **routing}

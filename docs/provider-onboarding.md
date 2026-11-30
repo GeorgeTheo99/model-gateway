@@ -559,6 +559,12 @@ Supported reusable request quirks are:
   `provider: {only: [fireworks], allow_fallbacks: false}` routing preference
   so only Fireworks serves the model (for example `glm-5.3-flash-or`, which
   then behaves like `glm-5.3-flash-fw`)
+- `openrouter_ai_studio_flex` — send OpenRouter's
+  `provider: {only: [google-ai-studio/flex], allow_fallbacks: false}` routing
+  preference so only Google AI Studio's flex tier (half price, best effort)
+  serves a Gemini model. Google keeps those prompts for abuse monitoring, so the
+  route takes neither `zdr: true` nor `openrouter_zdr`, and an OpenRouter
+  account that enforces zero data retention refuses it
 
 Two optional model fields are for consumers to show:
 

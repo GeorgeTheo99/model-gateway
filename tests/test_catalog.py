@@ -492,6 +492,8 @@ def test_load_model_info_document(tmp_path):
         ({"zdr": "yes"}, "zdr must be true or false"),
         ({"quirks": ["openrouter_zdr"]}, "requires zdr: true"),
         ({"quirks": ["openrouter_zdr"], "zdr": False}, "requires zdr: true"),
+        ({"quirks": ["openrouter_ai_studio_flex"], "zdr": True}, "takes no zdr"),
+        ({"quirks": ["openrouter_zdr", "openrouter_ai_studio_flex"], "zdr": True}, "takes no zdr"),
         ({"family": "claude"}, "family and base_model must be set together"),
         ({"base_model": "claude-opus-5.5"}, "family and base_model must be set together"),
         ({"family": "Claude", "base_model": "claude-opus-5.5"}, "family must be 1-64 lowercase"),

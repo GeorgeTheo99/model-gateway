@@ -52,6 +52,7 @@ ALLOWED_QUIRKS = {
     "gemini_thought_signatures",
     "openrouter_zdr",
     "openrouter_fireworks_only",
+    "openrouter_ai_studio_flex",
 }
 DISCOVERY_OVERRIDE_STATES = {
     "unavailable",

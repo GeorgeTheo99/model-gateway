@@ -217,7 +217,8 @@ def validate_client_metadata(entry: dict) -> None:
 
     ``zdr: true`` declares that the route keeps zero data retention upstream.
     The ``openrouter_zdr`` quirk enforces it on OpenRouter, so it requires the
-    declaration. ``base_model`` names the upstream model independently of the
+    declaration; ``openrouter_ai_studio_flex`` routes to an endpoint that keeps
+    prompts, so it rules both out. ``base_model`` names the upstream model independently of the
     route (every provider's route to it shares the key), and ``family`` groups
     models a consumer offers one provider choice for; they come together.
     """
@@ -240,6 +241,8 @@ def validate_client_metadata(entry: dict) -> None:
         quirks = [quirk.strip() for quirk in quirks.split(",")]
     if "openrouter_zdr" in quirks and zdr is not True:
         raise ValueError(f"model {name!r} openrouter_zdr quirk requires zdr: true")
+    if "openrouter_ai_studio_flex" in quirks and (zdr is True or "openrouter_zdr" in quirks):
+        raise ValueError(f"model {name!r} openrouter_ai_studio_flex keeps prompts: it takes no zdr or openrouter_zdr")
     for field in ("family", "base_model"):
         value = entry.get(field)
         if value is not None and (not isinstance(value, str) or not _ROUTE_GROUP_RE.fullmatch(value)):

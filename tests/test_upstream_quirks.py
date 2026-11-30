@@ -1186,3 +1186,10 @@ def test_openrouter_fireworks_only_pins_the_host_without_fallbacks():
     req = {"messages": [], "provider": {"sort": "price", "only": ["novita"], "allow_fallbacks": True}}
     assert _apply_openai_request_quirks(req, info) is None
     assert req["provider"] == {"sort": "price", "only": ["fireworks"], "allow_fallbacks": False, "zdr": True}
+
+
+def test_openrouter_ai_studio_flex_pins_the_flex_endpoint_without_fallbacks():
+    info = SimpleNamespace(quirks=frozenset({"openrouter_ai_studio_flex"}))
+    req = {"messages": [], "provider": {"sort": "price", "only": ["google-vertex"], "allow_fallbacks": True}}
+    assert _apply_openai_request_quirks(req, info) is None
+    assert req["provider"] == {"sort": "price", "only": ["google-ai-studio/flex"], "allow_fallbacks": False}
