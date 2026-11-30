@@ -870,6 +870,21 @@ def test_upsert_model_stores_and_validates_client_metadata(tmp_config, monkeypat
     assert "unsafe-zdr" not in [e["name"] for e in doc["llm"]]
 
 
+def test_upsert_model_stores_a_spot_tier(tmp_config, monkeypatch):
+    config_io.log_dir = tmp_config / "logs"
+    config_io.upsert_model(
+        "flex-test", provider="openrouter", provider_model_id="x/flex-test",
+        quirks=["openrouter_ai_studio_flex"], spot_of="claude-test",
+    )
+    doc = json.loads((tmp_config / "model-info.json").read_text())
+    assert next(e for e in doc["llm"] if e["name"] == "flex-test")["spot_of"] == "claude-test"
+    with pytest.raises(ValueError, match="take no base_model"):
+        config_io.upsert_model(
+            "bound-spot", provider="openrouter", provider_model_id="x/bound", spot_of="claude-test",
+            family="claude", base_model="claude-test",
+        )
+
+
 def test_set_model_enabled_writes_config_yaml(tmp_config, monkeypatch):
     """enabled state lives in config.yaml model_overrides, not model-info.json."""
     config_io.log_dir = tmp_config / "logs"
