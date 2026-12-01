@@ -144,3 +144,15 @@ API key): OpenAI's Chat Completions takes at most 128 tools and refuses tools wi
 `gpt-6.1-sol`. That route also carries `max_tokens` (as `max_output_tokens`), `temperature`,
 `top_p`, `prompt_cache_retention`, `service_tier`, `safety_identifier` and `user`, which the plan
 refuses. Requests without tools stay on Chat Completions.
+
+OpenAI's reasoning models take `temperature` and `top_p` only with reasoning effort `none`; at any
+other effort they refuse every value but the default. With no effort sent the model's default
+decides: `gpt-5.1`, `gpt-5.2` and `gpt-5.4` (with mini and nano) don't reason and take them; later
+models reason and refuse them. On the `openai` provider the gateway drops both from a reasoning
+model's request unless its effort is `none`, or no effort is sent to a model whose catalog row has
+the `reasoning_off_by_default` quirk (`config/directory/corrections.yaml`). This applies on Chat
+Completions, this translation, the native Responses route and the Messages translation alike, so a
+profile default such as `temperature: 0.2` doesn't fail every request. Directory rows and rows added
+from the provider's list get the quirk from those rules; a hand-written `model-info.json` row for
+one of these models needs `quirks: [reasoning_off_by_default]` itself, and any OpenAI reasoning row
+needs `thinking` set, or the gateway treats it as a model that doesn't reason.

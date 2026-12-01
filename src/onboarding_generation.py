@@ -44,6 +44,7 @@ ALLOWED_QUIRKS = {
     "force_reasoning_effort_max",
     "use_max_completion_tokens",
     "drop_fixed_sampling_fields",
+    "reasoning_off_by_default",
     "named_tool_choice_as_required",
     "inline_image_urls_only",
     "anthropic_tool_result_blocks",

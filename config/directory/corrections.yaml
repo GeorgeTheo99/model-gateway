@@ -115,6 +115,18 @@ rules:
     extended_cache_write: 2.0
   - match: {provider: openai}
     extended_cache_write: 2.5
+  # With no reasoning effort sent these reason not at all, so they take temperature and top_p;
+  # gpt-5.5 and later reason by default and refuse them (checked live 2026-12-01).
+  - match: {provider: openai, id: gpt-5.1}
+    quirks: [reasoning_off_by_default]
+  - match: {provider: openai, id: gpt-5.2}
+    quirks: [reasoning_off_by_default]
+  - match: {provider: openai, id: gpt-5.4}
+    quirks: [reasoning_off_by_default]
+  - match: {provider: openai, id: gpt-5.4-mini}
+    quirks: [reasoning_off_by_default]
+  - match: {provider: openai, id: gpt-5.4-nano}
+    quirks: [reasoning_off_by_default]
   # OpenRouter's Google cache_write is not a per-token write rate, and Google Vertex (the
   # zero-retention route) caps output at 64K where models.dev lists AI Studio's limit.
   - match: {provider: openrouter, lab: google}

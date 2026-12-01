@@ -136,6 +136,9 @@ providers:
   #   #   force_reasoning_effort_max   -> always send literal max
   #   #   use_max_completion_tokens    -> normalize completion-token field
   #   #   drop_fixed_sampling_fields   -> omit fixed sampling parameters
+  #   #   reasoning_off_by_default     -> an OpenAI reasoning model that doesn't reason unless asked,
+  #   #                                   so it keeps temperature/top_p when no effort is sent
+  #   #                                   (set per model, not per provider)
   #   #   named_tool_choice_as_required -> keep only the named tool, then require a tool call
   #   #   inline_image_urls_only       -> reject public HTTP(S) image URLs
   #   #   anthropic_tool_result_blocks -> use Anthropic image tags inside OpenAI tool results

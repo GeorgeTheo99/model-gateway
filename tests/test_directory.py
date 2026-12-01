@@ -91,6 +91,20 @@ def test_thinking_follows_reasoning_options(corrections):
     assert "thinking" not in plain.row and "thinking_levels" not in plain.row
 
 
+def test_openai_models_that_do_not_reason_by_default_are_marked(corrections):
+    """Only these keep temperature/top_p when no effort is sent (src/server.py)."""
+    options = [{"type": "effort", "values": ["none", "low", "high"]}]
+    for model_id in ("gpt-5.2", "gpt-5.4", "gpt-5.4-mini"):
+        row = _map(corrections, "openai", _model(model_id, reasoning=True, reasoning_options=options)).row
+        assert "reasoning_off_by_default" in row.get("quirks", []), model_id
+    # Deprecated on models.dev, so only ever added from the provider's own list.
+    for model_id in ("gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"):
+        assert "reasoning_off_by_default" in directory.owner_row("openai", model_id, corrections)["quirks"], model_id
+    for model_id in ("gpt-5.4-pro", "gpt-5.5", "gpt-6.1-terra"):
+        row = _map(corrections, "openai", _model(model_id, reasoning=True, reasoning_options=options)).row
+        assert "reasoning_off_by_default" not in row.get("quirks", []), model_id
+
+
 def test_prices_tiers_and_extended_cache_writes(corrections):
     model = _model("claude-y-2", canonical_model_id="anthropic/claude-y-2", cost={
         "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125, "reasoning": 0.5,

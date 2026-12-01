@@ -732,6 +732,39 @@ def _strip_fireworks_unsupported_message_fields(req: dict, info) -> None:
         log.info("Fireworks request cleanup: stripped %d unsupported field(s)", removed)
 
 
+# OpenAI's reasoning models take sampling controls only with reasoning off (effort "none"); with
+# any other effort they refuse every value but the default: "Unsupported parameter: 'temperature'"
+# on Responses, "does not support 0.2" on Chat Completions (checked 2026-12-01). With no effort
+# sent, the model's default decides: gpt-5.1, 5.2 and 5.4 default to none and take them, later
+# models (gpt-5.5 on, every gpt-6) reason and refuse them; the catalog marks the first kind with
+# the reasoning_off_by_default quirk. A profile default such as temperature 0.2 failed every
+# request to the second kind, so the gateway drops these rather than send a request OpenAI refuses.
+_OPENAI_REASONING_SAMPLING_FIELDS = ("temperature", "top_p")
+
+
+def _drop_openai_reasoning_sampling(req: dict, info, effort: object) -> None:
+    """Remove sampling controls an OpenAI reasoning model refuses at reasoning ``effort``.
+
+    ``effort`` is the upstream effort the request carries (None when it sends none). A reasoning
+    row (one that declares ``thinking``) of unknown default loses them: a dropped sampling hint is
+    better than a refused request. A row without ``thinking`` is treated as not reasoning.
+    """
+    if getattr(info, "provider", "") != "openai" or not getattr(info, "thinking", ""):
+        return
+    effort = effort if isinstance(effort, str) else None
+    if effort == "none" or (effort is None and "reasoning_off_by_default" in getattr(info, "quirks", ())):
+        return
+    dropped = [key for key in _OPENAI_REASONING_SAMPLING_FIELDS if req.pop(key, None) is not None]
+    if dropped:
+        log.info("OpenAI reasoning model %s: dropped %s (taken only with reasoning effort none)",
+                 getattr(info, "provider_model_id", ""), ", ".join(dropped))
+
+
+def _responses_effort(req: dict) -> object:
+    reasoning = req.get("reasoning")
+    return reasoning.get("effort") if isinstance(reasoning, dict) else None
+
+
 def _apply_openai_request_quirks(req: dict, info) -> str | None:
     """Apply declarative OpenAI-compatible request fixes.
 
@@ -3132,6 +3165,7 @@ async def _serve_responses(request: Request, body: dict, model: str):
             _omit_responses_images(body)
         body["model"] = info.provider_model_id
         _apply_gateway_reasoning(body, info, target_api="responses", request=request)
+        _drop_openai_reasoning_sampling(body, info, _responses_effort(body))
         request.state.api_key = info.api_key
         fwd = _forward_headers(request, provider=info.provider)
         endpoint = _upstream_endpoint(info, "/responses")
@@ -3527,6 +3561,7 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
     quirk_error = _apply_openai_request_quirks(body, info)
     if quirk_error:
         return _error_openai(400, "invalid_request_error", quirk_error)
+    _drop_openai_reasoning_sampling(body, info, body.get("reasoning_effort"))
     _strip_fireworks_unsupported_message_fields(body, info)
     _drop_unused_prompt_cache_key(body, info)
     _compress_fireworks_inline_images(body, info)
@@ -3711,6 +3746,7 @@ async def _handle_chat_responses(body: dict, info, model: str, request: Request,
         return _error_openai(400, "invalid_request_error", str(exc))
     if not plan:
         upstream.update({key: body[key] for key in _RESPONSES_API_FIELDS if body.get(key) is not None})
+        _drop_openai_reasoning_sampling(upstream, info, _responses_effort(upstream))
         cap = body.get("max_completion_tokens") or body.get("max_tokens")
         if isinstance(cap, int) and cap > 0:
             upstream["max_output_tokens"] = cap
@@ -4273,6 +4309,7 @@ async def messages(request: Request):
     quirk_error = _apply_openai_request_quirks(openai_req, info)
     if quirk_error:
         return _error(400, "invalid_request_error", quirk_error)
+    _drop_openai_reasoning_sampling(openai_req, info, openai_req.get("reasoning_effort"))
     _strip_fireworks_unsupported_message_fields(openai_req, info)
     _drop_unused_prompt_cache_key(openai_req, info)
     _compress_fireworks_inline_images(openai_req, info)

@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -538,7 +539,8 @@ def test_tool_using_chat_on_an_openai_key_runs_on_responses(plan_upstream, strea
     sent = seen[0]["body"]
     assert sent["model"] == "gpt-6.1-sol" and sent["store"] is False and sent["instructions"] == "sys"
     assert sent["reasoning"]["effort"] == "high" and len(sent["tools"][0]["tools"]) == 140
-    assert (sent["max_output_tokens"], sent["temperature"], sent["prompt_cache_retention"]) == (900, 0.2, "24h")
+    assert (sent["max_output_tokens"], sent["prompt_cache_retention"]) == (900, "24h")
+    assert "temperature" not in sent  # refused by a reasoning model at any effort but none
     if stream:
         assert '"finish_reason": "tool_calls"' in result.text and result.text.rstrip().endswith("data: [DONE]")
     else:
@@ -554,6 +556,83 @@ def test_chat_without_tools_on_an_openai_key_stays_on_chat_completions(plan_upst
         json={"model": "gpt-6.1-sol", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
     assert result.status_code == 200
     assert seen[0]["url"] == "https://api.openai.com/v1/chat/completions" and seen[0]["auth"] == "Bearer sk-api"
+
+
+_CHAT_DONE = [(b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},'
+               b'"finish_reason":"stop"}]}\n\n'), b"data: [DONE]\n\n"]
+_RESPONSES_DONE = _sse({"type": "response.completed", "response": {"id": "r", "output": [], "usage": {}}})
+_LOOK = {"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}
+
+
+def _sampling_request(route: str, model: str, effort: str | None) -> tuple[str, dict, list[bytes]]:
+    """A request on ``route`` carrying temperature and top_p, with ``effort`` as the client sends it."""
+    sampling = {"model": model, "stream": True, "temperature": 0.2, "top_p": 0.9}
+    if route == "responses":
+        body = {**sampling, "input": "hi", **({"reasoning": {"effort": effort}} if effort else {})}
+        return "/v1/responses", body, _RESPONSES_DONE
+    effort_field = {"reasoning_effort": effort} if effort else {}
+    if route == "messages":
+        body = {**sampling, "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}], **effort_field}
+        return "/v1/messages", body, _CHAT_DONE
+    body = {**sampling, "messages": [{"role": "user", "content": "hi"}], **effort_field}
+    if route == "chat_tools":
+        return "/v1/chat/completions", {**body, "tools": [_LOOK]}, TOOL_STREAM
+    return "/v1/chat/completions", body, _CHAT_DONE
+
+
+@pytest.mark.parametrize("route", ["chat", "chat_tools", "responses", "messages"])
+@pytest.mark.parametrize(("model", "effort", "kept"), [
+    ("gpt-6-luna", "off", True),      # reasoning off: OpenAI takes sampling controls
+    ("gpt-6-luna", "none", True),
+    ("gpt-6-luna", None, False),      # its default effort reasons
+    ("gpt-6-luna", "low", False),
+    ("gpt-6.1-sol", "high", False),
+    ("gpt-5.4", None, True),          # reasoning_off_by_default: no effort sent means none
+    ("gpt-5.4", "low", False),
+])
+def test_openai_reasoning_models_get_sampling_controls_only_with_reasoning_off(plan_upstream, route, model, effort, kept):
+    """OpenAI refuses temperature/top_p from a reasoning model unless its effort is none (checked 2026-12-01)."""
+    seen, state = plan_upstream
+    # A hand-written owner row, as production has for gpt-5.4.
+    providers._config["models"] = [{
+        "name": "gpt-5.4", "provider": "openai", "provider_model_id": "gpt-5.4", "thinking": "optional",
+        "thinking_levels": ["off", "low", "medium", "high"], "quirks": ["reasoning_off_by_default"]}]
+    providers._models = None
+    path, body, state["events"] = _sampling_request(route, model, effort)
+    result = TestClient(server.app).post(path, headers={"Authorization": f"Bearer {MYAI}"}, json=body)
+    assert result.status_code == 200, result.text
+    sent = seen[0]["body"]
+    assert ("temperature" in sent, "top_p" in sent) == (kept, kept)
+
+
+def test_a_profile_temperature_default_no_longer_fails_an_openai_reasoning_model(plan_upstream, monkeypatch):
+    """The reported failure: Home Server's pick profile sets temperature 0.2 on gpt-6.1-terra."""
+    seen, state = plan_upstream
+    state["events"] = _CHAT_DONE
+    monkeypatch.setattr(server, "_prepare_profile_execution", lambda request, path, body, **kw: (
+        server._apply_profile_defaults(body, {"temperature": 0.2, "max_output_tokens": 4096}, kw["protocol"])))
+    result = TestClient(server.app).post(
+        "/v1/chat/completions", headers={"Authorization": f"Bearer {MYAI}"},
+        json={"model": "gpt-6-luna", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+    assert result.status_code == 200, result.text
+    assert "temperature" not in seen[0]["body"]
+
+
+@pytest.mark.parametrize(("provider", "thinking", "quirks", "effort", "kept"), [
+    ("openai", "optional", (), "none", True),
+    ("openai", "optional", (), None, False),
+    ("openai", "optional", ("reasoning_off_by_default",), None, True),   # gpt-5.4 defaults to none
+    ("openai", "optional", ("reasoning_off_by_default",), "low", False),
+    ("openai", "always", (), {"bad": 1}, False),                         # junk effort counts as none sent
+    ("openai", "", (), None, True),                                      # not a reasoning model (gpt-4.1)
+    ("fireworks", "optional", (), "high", True),                         # other providers decide for themselves
+])
+def test_openai_reasoning_sampling_is_dropped_only_where_refused(provider, thinking, quirks, effort, kept):
+    req = {"temperature": 0.2, "top_p": 0.9, "max_tokens": 5}
+    info = SimpleNamespace(provider=provider, thinking=thinking, quirks=frozenset(quirks), provider_model_id="m")
+    server._drop_openai_reasoning_sampling(req, info, effort)
+    assert ("temperature" in req and "top_p" in req) is kept and req["max_tokens"] == 5
+
 
 def test_usage_limit_is_an_error_without_a_fallback(plan_upstream):
     _, state = plan_upstream

@@ -122,7 +122,7 @@ A `cloud_explicit` profile may set `"prefer_spot": true` (capability `profile_pr
 
 Defaults apply only when the request omitted an equivalent explicit control. The gateway never overwrites an explicit caller value. Supported defaults are:
 
-- `temperature`
+- `temperature` (dropped for an OpenAI reasoning model unless its reasoning effort is `none`; see [chatgpt-plan.md](chatgpt-plan.md))
 - `max_output_tokens`
 - `reasoning_effort`
 

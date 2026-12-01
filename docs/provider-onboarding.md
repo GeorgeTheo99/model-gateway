@@ -539,6 +539,9 @@ Supported reusable request quirks are:
 - `force_reasoning_effort_max`
 - `use_max_completion_tokens`
 - `drop_fixed_sampling_fields`
+- `reasoning_off_by_default` — an OpenAI reasoning model that doesn't reason
+  when no effort is sent (gpt-5.1, 5.2, 5.4), so it keeps `temperature` and
+  `top_p` then; see [chatgpt-plan.md](chatgpt-plan.md)
 - `named_tool_choice_as_required`
 - `inline_image_urls_only`
 - `anthropic_tool_result_blocks`
