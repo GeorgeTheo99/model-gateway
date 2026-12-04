@@ -43,7 +43,7 @@ from src.providers import (
     routable_ids,
     snapshot_registry as snapshot_provider_registry,
 )
-from src import bundle, chatgpt_auth, config_io, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, shipped
+from src import bundle, chatgpt_auth, config_io, cost_limits, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, shipped
 from src.version import CAPABILITIES, VERSION
 
 log = logging.getLogger("model-gateway")
@@ -963,6 +963,69 @@ async def admin_delete_provider(provider_id: str, request: Request):
         return _bad_request(f"Provider registry update rejected: {reload_error}")
     result["catalogs"] = await _regenerate_catalogs()
     return result
+
+
+@router.get("/admin/api/providers/{provider_id}/cost-limits")
+async def admin_get_provider_cost_limits(provider_id: str, request: Request):
+    """Return configured per-provider cost limits and live spend against each window."""
+    principal = require_admin_or_scope(request, "providers:manage")
+    _require_provider_scope(principal, provider_id)
+    import src.providers as providers_mod
+
+    canonical = canonical_provider(provider_id)
+    config = providers_mod._load_config()
+    if providers_mod._find_provider_location(config, canonical) is None:
+        return _bad_request(f"Provider {provider_id!r} is not configured", status=404)
+    status = cost_limits.evaluate_provider(canonical, config)
+    return {"provider": canonical, "cost_limits": status.to_dict()}
+
+
+@router.put("/admin/api/providers/{provider_id}/cost-limits")
+async def admin_put_provider_cost_limits(provider_id: str, request: Request):
+    """Set or replace per-provider cost limits (rolling, calendar, interval, lifetime) and fallback action."""
+    require_admin_auth(request)
+    require_admin_writes()
+    try:
+        body = await request.json()
+    except Exception:
+        return _bad_request("Invalid JSON body")
+    if body is not None and not isinstance(body, dict):
+        return _bad_request("Body must be a JSON object or null")
+    # Accept either the cost_limits object directly or {"cost_limits": {...}}.
+    payload = body.get("cost_limits") if isinstance(body, dict) and set(body) == {"cost_limits"} else body
+    try:
+        result, reload_error = _apply_registry_mutation(
+            lambda: config_io.set_provider_cost_limits(provider_id, payload),
+        )
+    except KeyError as exc:
+        return _bad_request(str(exc), status=404)
+    except (ValueError, OSError) as exc:
+        return _bad_request(str(exc))
+    if reload_error is not None:
+        return _bad_request(f"Provider registry update rejected: {reload_error}")
+    import src.providers as providers_mod
+
+    canonical = result["provider"]
+    evaluated = cost_limits.evaluate_provider(canonical, providers_mod._load_config())
+    return {"provider": canonical, "cost_limits": evaluated.to_dict(), "reloaded": True}
+
+
+@router.delete("/admin/api/providers/{provider_id}/cost-limits")
+async def admin_delete_provider_cost_limits(provider_id: str, request: Request):
+    """Remove per-provider cost limits."""
+    require_admin_auth(request)
+    require_admin_writes()
+    try:
+        result, reload_error = _apply_registry_mutation(
+            lambda: config_io.set_provider_cost_limits(provider_id, None),
+        )
+    except KeyError as exc:
+        return _bad_request(str(exc), status=404)
+    except (ValueError, OSError) as exc:
+        return _bad_request(str(exc))
+    if reload_error is not None:
+        return _bad_request(f"Provider registry update rejected: {reload_error}")
+    return {"provider": result["provider"], "cost_limits": None, "reloaded": True}
 
 
 @router.post("/admin/api/providers/{provider_id}/validate")

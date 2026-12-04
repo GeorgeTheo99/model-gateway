@@ -45,7 +45,7 @@ from src.responses import chat_to_responses, responses_result_events, responses_
 from src.signature_cache import store_from_extra_content
 from src.streaming import _flatten_list_content, translate_stream
 from src.translator import anthropic_to_openai, anthropic_to_openai_chat, openai_chat_to_anthropic, openai_to_anthropic
-from src import catalog, chatgpt_auth, chatgpt_responses, config_io, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
+from src import catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
 from src.usage import (
     anthropic_usage_to_openai_chat as convert_anthropic_usage_to_openai_chat,
     anthropic_usage_to_responses,
@@ -3131,6 +3131,9 @@ async def _serve_responses(request: Request, body: dict, model: str):
         return thinking_error
 
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
+    cost_error = _cost_limit_error(info, _error_openai)
+    if cost_error is not None:
+        return cost_error
     _inject_responses_instruction(body, info.system_instruction)
     _strip_gateway_controls(body)
     if info.provider == chatgpt_auth.PROVIDER:
@@ -3532,6 +3535,22 @@ def _retry_after_base_route_exhausted(
     return retry_model
 
 
+_COST_LIMIT_CODE = "provider_cost_limit_exceeded"
+
+
+def _cost_limit_error(info, error_fn) -> JSONResponse | None:
+    """Refuse a request if its resolved provider has exceeded a configured cost limit."""
+    status = cost_limits.evaluate_provider(info.provider, providers._load_config())
+    if not status.exceeded:
+        return None
+    resp = error_fn(429, "rate_limit_error", status.error_message())
+    resp.headers[_ERROR_CODE_HEADER] = _COST_LIMIT_CODE
+    retry_after = status.retry_after_seconds()
+    if retry_after is not None:
+        resp.headers["Retry-After"] = str(retry_after)
+    return resp
+
+
 async def _serve_chat_completions(request: Request, body: dict, model: str):
     """Serve a Chat Completions request for its resolved route ``model``."""
     inbound_source = getattr(request.state, "federation_source", None)
@@ -3568,6 +3587,9 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
 
     is_stream = body.get("stream", False)
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
+    cost_error = _cost_limit_error(info, _error_openai)
+    if cost_error is not None:
+        return cost_error
     _, image_error = _prepare_images(body, model, info, "/v1/chat/completions", _error_openai)
     if image_error:
         return image_error
@@ -4281,6 +4303,9 @@ async def _serve_messages(request: Request, body: dict, model: str):
         return thinking_error
 
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
+    cost_error = _cost_limit_error(info, _error)
+    if cost_error is not None:
+        return cost_error
     _strip_gateway_controls(body)
     _inject_anthropic_system_instruction(body, info.system_instruction)
     # Images are inspected on the lossless Anthropic→Chat translation. A vision

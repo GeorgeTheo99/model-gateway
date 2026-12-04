@@ -114,6 +114,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_provider ON requests(provider)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_provider_ts ON requests(provider, ts)")
     # Additive column migration for older DBs.
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(requests)")}
     for col, decl in _ADDITIVE_COLUMNS.items():
@@ -525,4 +526,41 @@ def tagged_usage(owner: str, *, tag: str | None = None, tag_prefix: str | None =
         "input_tokens": int(row["input_tokens"]),
         "output_tokens": int(row["output_tokens"]),
         "cached_read_tokens": int(row["cached_read_tokens"]),
+    }
+
+
+def provider_spend(
+    provider: str,
+    *,
+    since: float | None = None,
+    until: float | None = None,
+) -> dict:
+    """Total recorded spend for one canonical ``provider`` in ``[since, until)``.
+
+    Uses ``idx_requests_provider_ts`` for fast lookups during request routing.
+    Returns ``{"cost_usd", "requests", "unpriced_requests"}``.
+    """
+    clauses = ["provider = ?"]
+    params: list = [provider]
+    if since is not None:
+        clauses.append("ts >= ?")
+        params.append(float(since))
+    if until is not None:
+        clauses.append("ts < ?")
+        params.append(float(until))
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                   SUM(CASE WHEN cost_usd IS NULL OR pricing_complete = 0 THEN 1 ELSE 0 END) AS unpriced_requests
+            FROM requests WHERE {" AND ".join(clauses)}
+            """,
+            params,
+        ).fetchone()
+    return {
+        "requests": int(row["requests"]),
+        "cost_usd": round(float(row["cost_usd"]), 6),
+        "unpriced_requests": int(row["unpriced_requests"] or 0),
     }

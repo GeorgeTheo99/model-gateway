@@ -157,6 +157,35 @@ providers:
   #   auth_refresh: databricks-cli
   #   auth_profile: my-cli-profile   # optional; falls back to --host <base_url>
   #   auth_login: false              # optional kill switch for browser SSO
+  #
+  #   # cost_limits: optional per-provider spend caps evaluated against ledger.db.
+  #   # Any exceeded rule triggers `on_exceeded`:
+  #   #   fallback (default) -> bare model names/aliases step over to
+  #   #                         `fallback_provider` (if set) or the next ranked
+  #   #                         provider; pinned routes (or no backup) return 429
+  #   #   block              -> refuse with 429 provider_cost_limit_exceeded
+  #   # Supported windows: rolling_hours (hours), rolling_days (days),
+  #   # calendar_day, calendar_week (week_start), calendar_month (reset_day 1..31),
+  #   # interval (interval_days + anchor_date YYYY-MM-DD), lifetime (optional since).
+  #   # All calendar/interval/lifetime rules accept an optional IANA `timezone`.
+  #   cost_limits:
+  #     on_exceeded: fallback
+  #     fallback_provider: openrouter
+  #     rules:
+  #       - label: Daily cap
+  #         window: rolling_hours
+  #         hours: 24
+  #         limit_usd: 5.0
+  #       - label: Monthly billing cycle
+  #         window: calendar_month
+  #         reset_day: 1
+  #         timezone: America/New_York
+  #         limit_usd: 50.0
+  #       - label: 30-day cycle
+  #         window: interval
+  #         interval_days: 30
+  #         anchor_date: "2026-12-01"
+  #         limit_usd: 25.0
 
 # Runtime-local model overlay. Same schema as machine-local model-info.json
 # `llm` entries; merged on top of that catalog (overlay wins on id clash).

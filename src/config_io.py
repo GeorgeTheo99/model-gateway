@@ -481,6 +481,7 @@ def upsert_provider(
     api_key: str | None = None,
     protocol: str | None = None,
     default_headers: dict | None = None,
+    cost_limits: dict | None = ...,
 ) -> dict:
     """Create or update a provider block in config.yaml.
 
@@ -491,6 +492,8 @@ def upsert_provider(
     inline. Other fields are set only when provided. Returns the masked
     provider status dict (no secrets).
     """
+    from src import cost_limits as cost_limits_mod
+
     provider_id = (provider_id or "").strip().lower()
     if not provider_id:
         raise ValueError("provider_id is required")
@@ -510,6 +513,12 @@ def upsert_provider(
         block["protocol"] = protocol
     if default_headers is not None:
         block["default_headers"] = default_headers
+    if cost_limits is not ...:
+        normalized_limits = cost_limits_mod.validate_provider_cost_limits(provider_id, cost_limits)
+        if normalized_limits is None:
+            block.pop("cost_limits", None)
+        else:
+            block["cost_limits"] = normalized_limits
     if api_key is not None and not isinstance(api_key, str):
         raise ValueError("api_key must be a string")
     retired: list[Path] = []
@@ -527,6 +536,39 @@ def upsert_provider(
     _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
     _delete_unreferenced_key_files(config, retired)
     return _masked_block(provider_id, block)
+
+
+@_write_transaction
+def set_provider_cost_limits(provider_id: str, raw_limits: dict | None) -> dict:
+    """Set or clear ``cost_limits`` on an existing provider in config.yaml."""
+    from src import cost_limits as cost_limits_mod
+    from src.providers import _canonical_provider
+
+    canonical = _canonical_provider(provider_id)
+    if not canonical:
+        raise ValueError("provider_id is required")
+    normalized = cost_limits_mod.validate_provider_cost_limits(canonical, raw_limits)
+
+    config = load_config_full()
+    providers = config.get("providers") or {}
+    target_key = next(
+        (key for key in providers if _canonical_provider(key) == canonical and isinstance(providers[key], dict)),
+        None,
+    )
+    if target_key is None:
+        raise KeyError(f"Provider {provider_id!r} is not configured")
+
+    block = dict(providers[target_key])
+    if normalized is None:
+        block.pop("cost_limits", None)
+    else:
+        block["cost_limits"] = normalized
+    providers[target_key] = block
+    config["providers"] = providers
+
+    _backup(CONFIG_PATH)
+    _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
+    return {"provider": canonical, "cost_limits": normalized}
 
 
 @_write_transaction

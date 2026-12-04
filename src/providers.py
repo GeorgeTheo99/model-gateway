@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import yaml
 
-from src import catalog, chatgpt_auth, databricks_models, shipped
+from src import catalog, chatgpt_auth, cost_limits, databricks_models, shipped
 from src.config_lock import config_write_lock
 from src.secret_files import read_api_key_file
 
@@ -1211,17 +1211,49 @@ def resolve_base_model(model_id: str, *, locality: str | None = None, accept=Non
         provider = _canonical_provider(entry.get("provider"))
         return preference.index(provider) if provider in preference else len(preference)
 
-    for entry in sorted(entries, key=rank):
+    config = _load_config()
+    ordered = sorted(entries, key=rank)
+    by_provider: dict[str, list[dict]] = {}
+    for entry in ordered:
+        by_provider.setdefault(_canonical_provider(entry.get("provider")), []).append(entry)
+
+    visited: set[str] = set()
+    first_over_limit: str | None = None
+
+    def pick(entry: dict) -> str | None:
+        nonlocal first_over_limit
+        name = entry["name"]
+        if name in visited:
+            return None
+        visited.add(name)
         provider = _canonical_provider(entry.get("provider"))
         if provider == chatgpt_auth.PROVIDER and chatgpt_auth.usage_limited():
-            continue
+            return None
         if provider_credits_exhausted(provider):
-            continue
+            return None
         if accept is not None and not accept(entry):
-            continue
-        if _availability_for_entry(entry["name"], entry)["available"]:
-            return entry["name"]
-    return None
+            return None
+        if not _availability_for_entry(name, entry)["available"]:
+            return None
+        limit_status = cost_limits.evaluate_provider(provider, config)
+        if not limit_status.exceeded:
+            return name
+        if limit_status.on_exceeded == "block":
+            return name
+        if first_over_limit is None:
+            first_over_limit = name
+        if limit_status.fallback_provider:
+            for fb_entry in by_provider.get(limit_status.fallback_provider, ()):
+                chosen = pick(fb_entry)
+                if chosen is not None:
+                    return chosen
+        return None
+
+    for entry in ordered:
+        chosen = pick(entry)
+        if chosen is not None:
+            return chosen
+    return first_over_limit
 
 
 def _curated_local_name(model_id: str) -> bool:
@@ -1276,8 +1308,13 @@ def base_model_route(model_id: str, *, locality: str | None = None, accept=None)
         and entry.get("name") == entry.get("base_model")
         and model_id in (entry.get("name"), entry.get("alias"))
     )
+    over_limit_fallback = (
+        availability["available"]
+        and is_bare_or_alias
+        and cost_limits.should_fallback(_canonical_provider(entry.get("provider")), _load_config())[0]
+    )
     ranked = (availability["available"] and is_bare_or_alias
-              and (entry.get("origin") or {}).get("profile") == "models.dev")
+              and ((entry.get("origin") or {}).get("profile") == "models.dev" or over_limit_fallback))
     if not ranked and (availability["available"] or availability["reason"] not in _REROUTABLE):
         return None
     base = entry["base_model"] if ranked else model_id
@@ -1650,6 +1687,7 @@ def provider_status() -> list[dict]:
             "issues": issues,
             "warnings": _api_key_warnings(explicit_config, key_source),
             "pool_memberships": pool_memberships.get(provider, []),
+            "cost_limits": cost_limits.evaluate_provider(provider, config).to_dict(),
         })
     return result
 
