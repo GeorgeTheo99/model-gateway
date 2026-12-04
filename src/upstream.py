@@ -32,7 +32,12 @@ from src.circuit import (
     wait_for_recovery,
 )
 from src.model_fallback import fallback_after_error
-from src.providers import ensure_fresh_oauth_token, refresh_oauth_token
+from src.providers import (
+    clear_provider_credits_exhausted,
+    ensure_fresh_oauth_token,
+    is_google_credits_exhausted,
+    refresh_oauth_token,
+)
 
 log = logging.getLogger("model-gateway")
 
@@ -327,6 +332,8 @@ async def _retry_post(
                         probe_request = False
                     else:
                         record_success(circuit)
+                if provider == "google" and 200 <= resp.status_code < 300:
+                    clear_provider_credits_exhausted(provider)
                 if await memory_wait.again(provider, resp, request):
                     continue
                 return resp
@@ -341,6 +348,9 @@ async def _retry_post(
 
             if circuit and _is_circuit_breaker_status(resp.status_code):
                 record_failure(circuit, resp.status_code, resp.text[:200])
+
+            if provider == "google" and is_google_credits_exhausted(resp.status_code, resp.text):
+                return resp
 
             if attempt == max_attempts - 1:
                 return resp
@@ -474,6 +484,8 @@ async def _retry_send_stream(
                         probe_request = False
                     else:
                         record_success(circuit)
+                if provider == "google" and 200 <= resp.status_code < 300:
+                    clear_provider_credits_exhausted(provider)
                 try:
                     waiting = await memory_wait.again(provider, resp, request)
                 except BaseException:
@@ -499,6 +511,9 @@ async def _retry_send_stream(
 
             if circuit and _is_circuit_breaker_status(resp.status_code):
                 record_failure(circuit, resp.status_code, "")
+
+            if not fast_failover and provider == "google" and is_google_credits_exhausted(resp.status_code, resp.text):
+                return resp
 
             if attempt == max_attempts - 1:
                 return resp

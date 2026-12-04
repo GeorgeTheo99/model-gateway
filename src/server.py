@@ -3099,12 +3099,9 @@ async def create_response(request: Request):
     resolved = getattr(request.state, "base_route", None)
     fallback_body = copy.deepcopy({**body, "model": requested}) if resolved else None
     response = await _serve_responses(request, body, model)
-    if fallback_body is not None and _plan_usage_limited(response):
-        # As on Chat Completions: the next provider in the owner's order serves the base name.
-        chatgpt_auth.note_usage_limit()
-        retry_model = _redirect_retired_model(request, fallback_body, plan=True)
-        if retry_model != resolved[1]:
-            log.info("ChatGPT plan usage limit: %s served by %s instead", requested, retry_model)
+    if fallback_body is not None:
+        retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=True)
+        if retry_model is not None:
             return await _serve_responses(request, fallback_body, retry_model)
     return response
 
@@ -3489,13 +3486,9 @@ async def chat_completions(request: Request):
     resolved = getattr(request.state, "base_route", None)
     fallback_body = copy.deepcopy({**body, "model": requested}) if resolved else None
     response = await _serve_chat_completions(request, body, model)
-    if fallback_body is not None and _plan_usage_limited(response):
-        # The plan served a base-model name and is out of allowance: the next provider in the
-        # owner's order serves it instead (docs/adr/0005-models-dev-directory.md).
-        chatgpt_auth.note_usage_limit()
-        retry_model = _redirect_retired_model(request, fallback_body, plan=True)
-        if retry_model != resolved[1]:
-            log.info("ChatGPT plan usage limit: %s served by %s instead", requested, retry_model)
+    if fallback_body is not None:
+        retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=True)
+        if retry_model is not None:
             return await _serve_chat_completions(request, fallback_body, retry_model)
     return response
 
@@ -3503,6 +3496,40 @@ async def chat_completions(request: Request):
 def _plan_usage_limited(response) -> bool:
     headers = getattr(response, "headers", None)
     return headers is not None and headers.get(_ERROR_CODE_HEADER) == _CHATGPT_LIMIT_CODE
+
+
+def _base_route_exhausted_provider(request: Request, response) -> str | None:
+    """Which provider hit a quota/credit limit on a base-model route, if any."""
+    if _plan_usage_limited(response):
+        return chatgpt_auth.PROVIDER
+    if not isinstance(response, JSONResponse):
+        return None
+    served_provider = (getattr(request.state, "ledger_ctx", None) or {}).get("provider")
+    if served_provider == "google":
+        body_text = response.body.decode(errors="replace") if isinstance(response.body, (bytes, bytearray)) else ""
+        if providers.is_google_credits_exhausted(response.status_code, body_text):
+            return "google"
+    return None
+
+
+def _retry_after_base_route_exhausted(
+    request: Request, fallback_body: dict, resolved: tuple[str, str], response, *, plan: bool,
+) -> str | None:
+    """When a base-model route hits a quota/credit limit, note backoff and resolve the next provider."""
+    exhausted = _base_route_exhausted_provider(request, response)
+    if exhausted is None:
+        return None
+    if exhausted == chatgpt_auth.PROVIDER:
+        chatgpt_auth.note_usage_limit()
+    else:
+        providers.note_provider_credits_exhausted(exhausted)
+    request.state.base_route = None
+    request.state.pool_ctx = None
+    retry_model = _redirect_retired_model(request, fallback_body, plan=plan)
+    if retry_model == resolved[1] or _resolve_for(request, retry_model) is None:
+        return None
+    log.info("%s quota/credits exhausted: %s served by %s instead", exhausted, resolved[0], retry_model)
+    return retry_model
 
 
 async def _serve_chat_completions(request: Request, body: dict, model: str):
@@ -4211,7 +4238,20 @@ async def messages(request: Request):
     tier_error = _take_reasoning_tier(request, body, _error)
     if tier_error is not None:
         return tier_error
+    requested = body.get("model")
     model = _redirect_retired_model(request, body)
+    resolved = getattr(request.state, "base_route", None)
+    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved else None
+    response = await _serve_messages(request, body, model)
+    if fallback_body is not None:
+        retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=False)
+        if retry_model is not None:
+            return await _serve_messages(request, fallback_body, retry_model)
+    return response
+
+
+async def _serve_messages(request: Request, body: dict, model: str):
+    """Serve an Anthropic Messages request for its resolved route ``model``."""
     is_stream = body.get("stream", False)
     has_tools = bool(body.get("tools"))
 

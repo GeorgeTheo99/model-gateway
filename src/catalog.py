@@ -269,18 +269,18 @@ def entry_routable_ids(entry: dict) -> list[str]:
     Mirrors ``src.providers._entry_routable_ids`` so the merge keys the same way
     the router does. An owner-added (``custom-``) provider's upstream id is not
     one: it could otherwise claim another route's identifier. Nor is a ChatGPT
-    plan's: ``gpt-6.1-sol`` stays the API-key route's name. (A bare model name is
-    served in the owner's provider order, which puts the plan first by default:
-    docs/adr/0005-models-dev-directory.md.)
+    plan's or direct Google's: ``gpt-6.1-sol`` stays the API-key route's name
+    and ``gemini-4-neon`` stays OpenRouter's bare name, while bare model names
+    are served in the owner's provider order (docs/adr/0005-models-dev-directory.md).
     """
     ids = []
     provider = canonical_provider(entry.get("provider"))
-    custom = provider.startswith("custom-") or provider == "chatgpt"
+    skip_upstream_id = provider.startswith("custom-") or provider in ("chatgpt", "google")
     for field in ("name", "alias", "provider_model_id", "omlx_id"):
         value = entry.get(field)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"model {entry.get('name')!r} {field} must be a string")
-        if not (custom and field == "provider_model_id"):
+        if not (skip_upstream_id and field == "provider_model_id"):
             ids.append(value)
     extra_ids = entry.get("alternate_ids")
     if extra_ids is None:

@@ -530,6 +530,58 @@ def reload():
     _config = None
     _models = None
     _retired = {}
+    _provider_exhausted_until.clear()
+
+
+# When a prepaid provider (e.g. Google AI Studio Prepay) runs out of credits, bare model names
+# step over to the next provider in the owner's ranking for a while; the provider's own pinned
+# route names (``*-google``) still reach it directly.
+PROVIDER_CREDIT_BACKOFF_SECONDS = 60 * 60
+_provider_exhausted_until: dict[str, float] = {}
+
+_GOOGLE_CREDIT_MARKERS = (
+    "prepayment credits are depleted",
+    "prepayment credit",
+    "prepaid credit",
+    "credits are depleted",
+    "credits depleted",
+    "insufficient credit",
+    "out of credit",
+    "check your plan and billing",
+    "billing account",
+)
+
+
+def is_google_credits_exhausted(status_code: int, body_text: str = "") -> bool:
+    """Whether a Google Gemini API error means prepaid/billing credits are exhausted
+    (distinct from a transient per-minute rate limit)."""
+    if status_code == 402:
+        return True
+    if status_code not in (403, 429):
+        return False
+    lowered = (body_text or "").lower()
+    return any(marker in lowered for marker in _GOOGLE_CREDIT_MARKERS)
+
+
+def note_provider_credits_exhausted(
+    provider: str, *, now: float | None = None, duration: float | None = None,
+) -> None:
+    key = _canonical_provider(provider)
+    backoff = PROVIDER_CREDIT_BACKOFF_SECONDS if duration is None else duration
+    _provider_exhausted_until[key] = (time.time() if now is None else now) + backoff
+
+
+def provider_credits_exhausted(provider: str, *, now: float | None = None) -> bool:
+    key = _canonical_provider(provider)
+    until = _provider_exhausted_until.get(key, 0.0)
+    return (time.time() if now is None else now) < until
+
+
+def clear_provider_credits_exhausted(provider: str | None = None) -> None:
+    if provider is None:
+        _provider_exhausted_until.clear()
+    else:
+        _provider_exhausted_until.pop(_canonical_provider(provider), None)
 
 
 chatgpt_auth.on_change(reload)
@@ -1160,7 +1212,10 @@ def resolve_base_model(model_id: str, *, locality: str | None = None, accept=Non
         return preference.index(provider) if provider in preference else len(preference)
 
     for entry in sorted(entries, key=rank):
-        if _canonical_provider(entry.get("provider")) == chatgpt_auth.PROVIDER and chatgpt_auth.usage_limited():
+        provider = _canonical_provider(entry.get("provider"))
+        if provider == chatgpt_auth.PROVIDER and chatgpt_auth.usage_limited():
+            continue
+        if provider_credits_exhausted(provider):
             continue
         if accept is not None and not accept(entry):
             continue
@@ -1216,12 +1271,16 @@ def base_model_route(model_id: str, *, locality: str | None = None, accept=None)
     """
     entry = _load_models().get(model_id)
     availability = _availability_for_entry(model_id, entry)
-    ranked = (availability["available"] and entry is not None and entry.get("name") == model_id
-              and entry.get("base_model") == model_id
+    is_bare_or_alias = (
+        entry is not None
+        and entry.get("name") == entry.get("base_model")
+        and model_id in (entry.get("name"), entry.get("alias"))
+    )
+    ranked = (availability["available"] and is_bare_or_alias
               and (entry.get("origin") or {}).get("profile") == "models.dev")
     if not ranked and (availability["available"] or availability["reason"] not in _REROUTABLE):
         return None
-    base = model_id
+    base = entry["base_model"] if ranked else model_id
     if entry is None and _curated_local_name(model_id) and locality != "cloud_explicit":
         # A gateway local AI model this Mac has not installed stays local: another local route of
         # its base model, a trusted peer, or nothing; never a cloud route that shares its base
@@ -1233,14 +1292,15 @@ def base_model_route(model_id: str, *, locality: str | None = None, accept=None)
             return None
         locality = "local_only"
     if entry is not None:
-        if entry.get("base_model") != model_id:
+        if entry.get("base_model") != base:
             return None
         entry_locality = "local_only" if _canonical_provider(entry.get("provider")) == "omlx" else "cloud_explicit"
         if locality not in (None, entry_locality):
             return None
         locality = entry_locality
     route = resolve_base_model(base, locality=locality, accept=accept)
-    return route if route != model_id else None
+    current_name = entry["name"] if entry is not None else model_id
+    return route if route != current_name else None
 
 
 @_registry_locked
