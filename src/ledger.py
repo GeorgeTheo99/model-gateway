@@ -126,6 +126,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_usage_tag ON requests(usage_owner, usage_tag, ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_source_provider_ts ON requests(caller_source, provider, ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_cred_provider_ts ON requests(caller_credential, provider, ts)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY,
+            ts REAL NOT NULL,
+            event_type TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            acknowledged_at REAL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts)")
 
 
 def init() -> None:
@@ -542,19 +558,27 @@ def tagged_usage(owner: str, *, tag: str | None = None, tag_prefix: str | None =
 def spend(
     *,
     provider: str | None = None,
+    providers: list[str] | tuple[str, ...] | None = None,
     source: str | None = None,
     credential: str | None = None,
     since: float | None = None,
     until: float | None = None,
 ) -> dict:
-    """Total recorded spend filtered by any combination of provider, caller source/credential, and time window.
+    """Total recorded spend filtered by any combination of provider(s), caller source/credential, and time window.
 
     Uses ``(provider, ts)``, ``(caller_source, provider, ts)``, or ``(caller_credential, provider, ts)``
     indexes for fast routing-time evaluation.
     """
     clauses: list[str] = []
     params: list = []
-    if provider is not None:
+    if providers is not None:
+        unique = [str(p) for p in dict.fromkeys(providers) if p]
+        if not unique:
+            return {"requests": 0, "cost_usd": 0.0, "unpriced_requests": 0}
+        placeholders = ",".join("?" for _ in unique)
+        clauses.append(f"provider IN ({placeholders})")
+        params.extend(unique)
+    elif provider is not None:
         clauses.append("provider = ?")
         params.append(provider)
     if source is not None:
@@ -586,6 +610,87 @@ def spend(
         "cost_usd": round(float(row["cost_usd"]), 6),
         "unpriced_requests": int(row["unpriced_requests"] or 0),
     }
+
+
+def record_alert_once(
+    *,
+    alert_id: str,
+    ts: float,
+    event_type: str,
+    subject: str,
+    severity: str,
+    title: str,
+    message: str,
+    payload: dict,
+) -> bool:
+    """Insert an alert row keyed by ``alert_id`` if not already recorded.
+
+    Returns ``True`` when inserted (caller should dispatch sinks), ``False`` when
+    a duplicate for this window already exists.
+    """
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO alerts (
+                id, ts, event_type, subject, severity, title, message, payload_json
+            ) VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (alert_id, float(ts), event_type, subject, severity, title, message, json.dumps(payload)),
+        )
+        return cur.rowcount == 1
+
+
+def list_alerts(
+    *,
+    limit: int = 50,
+    unacknowledged_only: bool = False,
+    since: float | None = None,
+) -> list[dict]:
+    """Return stored CloudEvents alerts (newest first)."""
+    clauses: list[str] = []
+    params: list = []
+    if unacknowledged_only:
+        clauses.append("acknowledged_at IS NULL")
+    if since is not None:
+        clauses.append("ts >= ?")
+        params.append(float(since))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 500)))
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        rows = conn.execute(
+            f"""
+            SELECT id, ts, event_type, subject, severity, title, message, payload_json, acknowledged_at
+            FROM alerts {where}
+            ORDER BY ts DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        try:
+            event = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            event = {}
+        if not isinstance(event, dict):
+            event = {}
+        event.setdefault("id", row["id"])
+        event["acknowledged_at"] = row["acknowledged_at"]
+        out.append(event)
+    return out
+
+
+def acknowledge_alert(alert_id: str) -> bool:
+    """Mark an alert acknowledged; returns True if the row existed."""
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        cur = conn.execute(
+            "UPDATE alerts SET acknowledged_at = COALESCE(acknowledged_at, ?) WHERE id = ?",
+            (time.time(), alert_id),
+        )
+        return cur.rowcount > 0
 
 
 def provider_spend(

@@ -481,6 +481,7 @@ def upsert_provider(
     api_key: str | None = None,
     protocol: str | None = None,
     default_headers: dict | None = None,
+    account: str | None = ...,
     cost_limits: dict | None = ...,
 ) -> dict:
     """Create or update a provider block in config.yaml.
@@ -513,6 +514,12 @@ def upsert_provider(
         block["protocol"] = protocol
     if default_headers is not None:
         block["default_headers"] = default_headers
+    if account is not ...:
+        normalized_account = cost_limits_mod.validate_account(account)
+        if normalized_account is None:
+            block.pop("account", None)
+        else:
+            block["account"] = normalized_account
     if cost_limits is not ...:
         normalized_limits = cost_limits_mod.validate_provider_cost_limits(provider_id, cost_limits)
         if normalized_limits is None:
@@ -599,6 +606,22 @@ def delete_cost_limit(policy_id: str) -> dict:
     _backup(CONFIG_PATH)
     _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
     return {"deleted": pid}
+
+
+@_write_transaction
+def set_alerts_config(raw_alerts: dict | None) -> dict:
+    """Set or clear the top-level ``alerts:`` config block in config.yaml."""
+    from src import alerts as alerts_mod
+
+    normalized = alerts_mod.validate_alerts_config(raw_alerts)
+    config = load_config_full()
+    if normalized:
+        config["alerts"] = normalized
+    else:
+        config.pop("alerts", None)
+    _backup(CONFIG_PATH)
+    _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
+    return alerts_mod.masked_alerts_config(config)
 
 
 @_write_transaction

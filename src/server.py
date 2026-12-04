@@ -45,7 +45,7 @@ from src.responses import chat_to_responses, responses_result_events, responses_
 from src.signature_cache import store_from_extra_content
 from src.streaming import _flatten_list_content, translate_stream
 from src.translator import anthropic_to_openai, anthropic_to_openai_chat, openai_chat_to_anthropic, openai_to_anthropic
-from src import catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
+from src import alerts, catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
 from src.usage import (
     anthropic_usage_to_openai_chat as convert_anthropic_usage_to_openai_chat,
     anthropic_usage_to_responses,
@@ -2200,6 +2200,13 @@ def _ledger_record(
             usage_tag=usage_tag if usage_owner else None, usage_owner=usage_owner if usage_tag else None,
             caller_source=caller_source, caller_credential=caller_credential,
         )
+        if provider and cost.cost_usd:
+            cost_limits.check_post_request_alerts(
+                provider,
+                providers._load_config(),
+                caller=cost_limits.CallerScope(source=caller_source, credential=caller_credential),
+                config_path=providers.CONFIG_PATH,
+            )
     except Exception as exc:  # noqa: BLE001 - ledger must never break requests
         log.warning("ledger record failed: %s", exc)
 
@@ -3562,12 +3569,14 @@ _COST_LIMIT_CODE = "cost_limit_exceeded"
 
 
 def _cost_limit_error(info, request: Request, error_fn) -> JSONResponse | None:
-    """Refuse a request if any matching cost-limit policy (provider, source, or global) is exceeded."""
+    """Refuse a request if any matching cost-limit policy (provider, account, source, or global) is exceeded."""
+    cfg = providers._load_config()
     blocking = cost_limits.evaluate_for_execution(
-        info.provider, providers._load_config(), caller=_caller_scope(request),
+        info.provider, cfg, caller=_caller_scope(request),
     )
     if blocking is None:
         return None
+    alerts.emit_cost_limit_alert(blocking, cfg, config_path=providers.CONFIG_PATH)
     resp = error_fn(429, "rate_limit_error", blocking.error_message())
     resp.headers[_ERROR_CODE_HEADER] = _COST_LIMIT_CODE
     retry_after = blocking.retry_after_seconds()

@@ -107,6 +107,8 @@ def _isolate_runtime_config(tmp_path, monkeypatch):
     # Startup writes the consumer discovery file; never touch the real one.
     monkeypatch.setenv("MODEL_GATEWAY_ENDPOINT_FILE", str(tmp_path / "endpoint.json"))
     monkeypatch.setenv("MODEL_GATEWAY_LEGACY_BACKUP_DIRS", str(tmp_path / "logs" / "config-backups"))
+    # Never pop real macOS notifications during pytest runs.
+    monkeypatch.setenv("MODEL_GATEWAY_ALERTS_MACOS", "0")
     from src import config_io
     monkeypatch.setattr(config_io, "log_dir", tmp_path / "logs")
     monkeypatch.setattr(providers, "CONFIG_PATH", cfg)

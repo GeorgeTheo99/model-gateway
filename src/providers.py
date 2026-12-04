@@ -1690,6 +1690,7 @@ def provider_status() -> list[dict]:
             "base_url": base_url,
             "base_url_redacted": base_url != provider_config.get("base_url", ""),
             "protocol": provider_config.get("protocol", "openai") if provider_config else "openai",
+            "account": explicit_config.get("account") if isinstance(explicit_config.get("account"), str) else None,
             "has_api_key": has_api_key,
             "api_key_source": key_source,
             "state": state,

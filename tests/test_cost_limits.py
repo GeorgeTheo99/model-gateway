@@ -235,7 +235,7 @@ def test_validation_rejects_invalid_policies():
         cost_limits.validate_policy(
             {"id": "bad", "provider": "google", "fallback_provider": "gemini", "rules": [{"window": "calendar_day", "limit_usd": 5}]}
         )
-    with pytest.raises(ValueError, match="requires a provider scope"):
+    with pytest.raises(ValueError, match="requires a single provider scope"):
         cost_limits.validate_policy(
             {"id": "bad", "source": "pi", "on_exceeded": "fallback", "rules": [{"window": "calendar_day", "limit_usd": 5}]}
         )
@@ -625,3 +625,202 @@ def test_admin_api_cost_limits_crud_and_filters(monkeypatch, tmp_path):
     d1 = client.delete("/admin/api/cost-limits/pi-google", headers=ADMIN)
     assert d1.status_code == 200 and d1.json()["deleted"] == "pi-google"
     assert client.delete("/admin/api/cost-limits/pi-google", headers=ADMIN).status_code == 404
+
+
+# ── Account groups, soft alerts, and CloudEvents publishing ──────────────────
+
+
+def test_account_groups_separate_personal_vs_gtlabs_and_soft_alert_deduplicates(monkeypatch, tmp_path):
+    from src import alerts
+
+    corrections = directory.load_corrections()
+    snapshot = _snapshot(corrections)
+    cfg_path = tmp_path / "config.yaml"
+    cfg = {
+        "auth": {"admin_keys": ["admin"]},
+        "providers": {
+            "google": {
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "api_key": "google-secret-key",
+                "account": "personal",
+            },
+            "openrouter": {
+                "base_url": "https://openrouter.ai/api/v1",
+                "api_key": "openrouter-secret-key",
+                "account": "personal",
+            },
+            "fireworks": {
+                "base_url": "https://api.fireworks.ai/inference/v1",
+                "api_key": "fireworks-secret-key",
+                "account": "gtlabs",
+            },
+        },
+        "alerts": {
+            "macos_notification": True,
+            "webhooks": [{"id": "pi-jobs-hook", "url": "http://127.0.0.1:8790/api/hooks/7"}],
+        },
+        "cost_limits": [
+            {
+                "id": "personal-soft-200",
+                "account": "personal",
+                "on_exceeded": "alert",
+                "rules": [{"window": "calendar_month", "limit_usd": 200.0}],
+            },
+            {
+                "id": "personal-hard-500",
+                "account": "personal",
+                "on_exceeded": "block",
+                "rules": [{"window": "calendar_month", "limit_usd": 500.0}],
+            },
+            {
+                "id": "gtlabs-hard-100",
+                "account": "gtlabs",
+                "on_exceeded": "block",
+                "rules": [{"window": "calendar_month", "limit_usd": 100.0}],
+            },
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    info_path = tmp_path / "model-info.json"
+    info_path.write_text(json.dumps({"llm": []}))
+    monkeypatch.setattr(providers, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(providers, "MODEL_INFO_PATH", info_path)
+    monkeypatch.setattr(shipped, "_packaged", lambda: {})
+    monkeypatch.setattr(
+        shipped,
+        "_directory",
+        lambda config, ready, keep, config_path=None: directory.layer(
+            config, ready=ready, keep=keep, snapshot=snapshot, corrections=corrections
+        ),
+    )
+    providers.reload()
+
+    webhook_deliveries: list[tuple[str, dict, dict]] = []
+    macos_deliveries: list[tuple[str, str]] = []
+
+    def fake_post(url, *, content, headers, timeout):
+        webhook_deliveries.append((url, json.loads(content.decode()), dict(headers)))
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(alerts.httpx, "post", fake_post)
+    monkeypatch.setattr(alerts, "_send_macos_notification", lambda title, msg: macos_deliveries.append((title, msg)) or None)
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=_mock_transport(calls), **kw))
+    # Run sink dispatch synchronously in tests so assertions are deterministic.
+    orig_emit = alerts.emit_cost_limit_alert
+    monkeypatch.setattr(
+        alerts,
+        "emit_cost_limit_alert",
+        lambda policy_eval, config, **kw: orig_emit(policy_eval, config, **{**kw, "async_dispatch": False}),
+    )
+
+    client = TestClient(server.app)
+
+    # Spend $199 on personal (google + openrouter): crossing $200 via a real $1.80 request triggers soft alert
+    # ONCE without blocking!
+    _record_spend("google", 100.0)
+    _record_spend("openrouter", 99.0)
+    r1 = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r1.status_code == 200, r1.text
+    assert len(webhook_deliveries) == 1
+    url, ce, hdrs = webhook_deliveries[0]
+    assert url == "http://127.0.0.1:8790/api/hooks/7"
+    assert ce["specversion"] == "1.0"
+    assert ce["type"] == "com.model-gateway.cost_limit.exceeded"
+    assert ce["subject"] == "personal-soft-200"
+    assert ce["data"]["action"] == "alert"
+    assert ce["data"]["account"] == "personal"
+    assert hdrs["Content-Type"].startswith("application/cloudevents+json")
+    assert hdrs["ce-type"] == "com.model-gateway.cost_limit.exceeded"
+    assert len(macos_deliveries) == 1
+
+    # Second request still succeeds AND does not duplicate the soft alert in the same billing month!
+    r2 = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r2.status_code == 200
+    assert len(webhook_deliveries) == 1
+    assert len(macos_deliveries) == 1
+
+    # Push personal over $500 hard cap -> personal providers blocked with 429, while gtlabs (fireworks) still works!
+    _record_spend("openrouter", 310.0)
+    r_hard = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r_hard.status_code == 429
+    assert "personal-hard-500" in r_hard.json()["error"]["message"]
+    assert len(webhook_deliveries) == 2
+    assert webhook_deliveries[1][1]["subject"] == "personal-hard-500"
+
+    r_gtlabs = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon-fw", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r_gtlabs.status_code == 200, r_gtlabs.text
+
+    # Push gtlabs over $100 -> gtlabs blocked separately.
+    _record_spend("fireworks", 105.0)
+    r_gtlabs_blocked = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon-fw", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r_gtlabs_blocked.status_code == 429
+    assert "gtlabs-hard-100" in r_gtlabs_blocked.json()["error"]["message"]
+
+
+def test_admin_api_alerts_list_ndjson_ack_config_and_test(monkeypatch, tmp_path):
+    from src import alerts
+
+    _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("MODEL_GATEWAY_ADMIN_WRITES", "true")
+    monkeypatch.setattr(alerts, "_send_macos_notification", lambda title, msg: None)
+    client = TestClient(server.app)
+
+    # Configure alerts via PUT /admin/api/alerts/config
+    r_cfg = client.put(
+        "/admin/api/alerts/config",
+        headers=ADMIN,
+        json={
+            "macos_notification": True,
+            "webhooks": [{"id": "pi-jobs", "url": "http://127.0.0.1:8790/api/hooks/1"}],
+        },
+    )
+    assert r_cfg.status_code == 200, r_cfg.text
+    assert r_cfg.json()["alerts"]["macos_notification"] is True
+    assert r_cfg.json()["alerts"]["webhooks"][0]["id"] == "pi-jobs"
+
+    # Trigger a test alert (mock webhook transport)
+    monkeypatch.setattr(alerts.httpx, "post", lambda *a, **kw: httpx.Response(200))
+    r_test = client.post("/admin/api/alerts/test", headers=ADMIN, json={"message": "hello alerts"})
+    assert r_test.status_code == 200, r_test.text
+    ev = r_test.json()["event"]
+    assert ev["specversion"] == "1.0"
+    assert ev["type"] == "com.model-gateway.alert.test"
+    assert "macos_notification" in r_test.json()["delivered"]
+    assert "webhook:pi-jobs" in r_test.json()["delivered"]
+
+    # GET /admin/api/alerts (JSON and NDJSON for pi-jobs watch)
+    listed = client.get("/admin/api/alerts?unacknowledged=true", headers=ADMIN).json()["alerts"]
+    assert len(listed) == 1 and listed[0]["id"] == ev["id"]
+
+    ndjson = client.get("/admin/api/alerts?format=ndjson", headers=ADMIN)
+    assert ndjson.status_code == 200
+    lines = [json.loads(line) for line in ndjson.text.strip().splitlines()]
+    assert len(lines) == 1 and lines[0]["id"] == ev["id"]
+
+    # Acknowledge alert
+    ack = client.post(f"/admin/api/alerts/{ev['id']}/ack", headers=ADMIN)
+    assert ack.status_code == 200
+    assert client.get("/admin/api/alerts?unacknowledged=true", headers=ADMIN).json()["alerts"] == []
+

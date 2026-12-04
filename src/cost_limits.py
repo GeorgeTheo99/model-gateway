@@ -1,39 +1,49 @@
-"""Unified cost-limit policies: per-provider, per-source, per-(source, provider), or global.
+"""Unified cost-limit policies: per-provider, per-account, per-provider-group, per-source, or global.
 
 Configured in ``config.yaml`` under top-level ``cost_limits`` (legacy inline
 ``providers.<id>.cost_limits`` blocks are also loaded transparently)::
 
+    providers:
+      google:
+        account: personal
+        ...
+      anthropic:
+        account: personal
+        ...
+
     cost_limits:
-      - id: google-monthly
+      - id: google-monthly-100
         provider: google
-        on_exceeded: fallback           # "fallback" (default when provider is set) | "block"
+        on_exceeded: fallback           # "fallback" | "block" | "alert"
         fallback_provider: openrouter   # optional; defaults to next ranked provider
         rules:
-          - label: 24h cap
-            window: rolling_hours
-            hours: 24
-            limit_usd: 10.0
-          - label: Monthly budget
-            window: calendar_month      # reset_day: 1..31 (default 1)
+          - window: calendar_month
             timezone: America/New_York
-            limit_usd: 80.0
+            limit_usd: 100.0
 
-      - id: dessecker-monthly
-        source: dessecker               # consumer name, "admin", "legacy", "anonymous",
-        on_exceeded: block              # "credential:<id>", or "peer:<node_id>"
+      - id: personal-monthly-soft-200
+        account: personal               # sums every provider tagged `account: personal`
+        on_exceeded: alert              # soft limit: emits CloudEvent alert once/window, never blocks
         rules:
           - window: calendar_month
-            limit_usd: 25.0
+            timezone: America/New_York
+            limit_usd: 200.0
 
-      - id: pi-google-daily
-        source: pi
-        provider: google
-        on_exceeded: fallback
-        fallback_provider: openrouter
+      - id: personal-monthly-hard-500
+        account: personal
+        on_exceeded: block
         rules:
-          - window: rolling_hours
-            hours: 24
-            limit_usd: 5.0
+          - window: calendar_month
+            timezone: America/New_York
+            limit_usd: 500.0
+
+      - id: gtlabs-monthly-hard-100
+        account: gtlabs
+        on_exceeded: block
+        rules:
+          - window: calendar_month
+            timezone: America/New_York
+            limit_usd: 100.0
 
 Supported windows:
   - ``rolling_hours``  (``hours`` > 0): sliding window ``[now - hours*3600, now]``
@@ -55,9 +65,10 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from src import catalog, ledger
+from src import alerts, catalog, ledger
 
 VALID_WINDOWS = frozenset({
     "rolling_hours",
@@ -69,11 +80,12 @@ VALID_WINDOWS = frozenset({
     "lifetime",
 })
 
-VALID_ACTIONS = frozenset({"fallback", "block"})
+VALID_ACTIONS = frozenset({"fallback", "block", "alert"})
 
 _LOCAL_FREE_PROVIDERS = frozenset({"omlx", "media"})
 _POLICY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
 _SOURCE_RE = re.compile(r"^(?:credential:|peer:)?[a-z0-9][a-z0-9_-]{0,63}$")
+_ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _WEEKDAYS: dict[str, int] = {
     "monday": 0,
@@ -85,7 +97,9 @@ _WEEKDAYS: dict[str, int] = {
     "sunday": 6,
 }
 
-_POLICY_KEYS = frozenset({"id", "enabled", "provider", "source", "on_exceeded", "fallback_provider", "rules"})
+_POLICY_KEYS = frozenset(
+    {"id", "enabled", "provider", "providers", "account", "source", "on_exceeded", "fallback_provider", "rules"}
+)
 _LEGACY_PROVIDER_KEYS = frozenset({"enabled", "on_exceeded", "fallback_provider", "rules"})
 _COMMON_RULE_KEYS = frozenset({"limit_usd", "window", "label", "timezone"})
 _WINDOW_RULE_KEYS: dict[str, frozenset[str]] = {
@@ -151,6 +165,9 @@ class RuleEvaluation:
 class PolicyEvaluation:
     policy_id: str
     provider: str | None = None
+    providers: tuple[str, ...] = field(default_factory=tuple)
+    account: str | None = None
+    matched_providers: tuple[str, ...] = field(default_factory=tuple)
     source: str | None = None
     enabled: bool = True
     on_exceeded: str = "block"
@@ -162,7 +179,14 @@ class PolicyEvaluation:
 
     @property
     def specificity(self) -> int:
-        return (2 if self.source else 0) + (1 if self.provider else 0)
+        score = 0
+        if self.source:
+            score += 4
+        if self.provider:
+            score += 2
+        elif self.providers or self.account:
+            score += 1
+        return score
 
     def retry_after_seconds(self, now: float | None = None) -> int | None:
         if not self.exceeded or self.blocking_rule is None or self.blocking_rule.resets_at is None:
@@ -177,6 +201,10 @@ class PolicyEvaluation:
             parts.append(f"source {self.source!r}")
         if self.provider:
             parts.append(f"provider {self.provider!r}")
+        elif self.account:
+            parts.append(f"account {self.account!r}")
+        elif self.providers:
+            parts.append(f"providers [{', '.join(self.providers)}]")
         return " on ".join(parts) if parts else "global"
 
     def error_message(self) -> str:
@@ -199,11 +227,16 @@ class PolicyEvaluation:
             "id": self.policy_id,
             "enabled": self.enabled,
             "provider": self.provider,
+            "account": self.account,
             "source": self.source,
             "on_exceeded": self.on_exceeded,
             "exceeded": self.exceeded,
             "rules": [r.to_dict() for r in self.rules],
         }
+        if self.providers:
+            out["providers"] = list(self.providers)
+        if self.account is not None:
+            out["matched_providers"] = list(self.matched_providers)
         if self.fallback_provider:
             out["fallback_provider"] = self.fallback_provider
         if self.blocking_rule is not None:
@@ -215,7 +248,7 @@ class PolicyEvaluation:
 
 @dataclass(frozen=True)
 class ProviderDecision:
-    """Combined decision across all policies matching one (provider, caller) pair."""
+    """Combined decision across all policies matching one (provider, caller) pair for routing."""
 
     exceeded: bool = False
     action: str | None = None  # "block" | "fallback" | None
@@ -319,6 +352,17 @@ def validate_source(source: object) -> str | None:
     return normalized
 
 
+def validate_account(account: object) -> str | None:
+    if account is None:
+        return None
+    if not isinstance(account, str) or not account.strip():
+        raise ValueError("account must be a non-empty string (e.g. 'personal', 'gtlabs')")
+    normalized = account.strip().lower()
+    if not _ACCOUNT_RE.fullmatch(normalized):
+        raise ValueError(f"invalid account {account!r}; use lowercase letters, digits, '_' or '-'")
+    return normalized
+
+
 def validate_rule(raw: object) -> dict:
     """Validate and normalize one cost-limit rule dict."""
     if not isinstance(raw, dict):
@@ -393,6 +437,20 @@ def validate_policy(raw: object, *, policy_id: str | None = None) -> dict:
             raise ValueError("provider must be a non-empty provider id")
         provider = catalog.canonical_provider(raw["provider"])
 
+    providers_list: list[str] | None = None
+    if raw.get("providers") is not None:
+        if not isinstance(raw["providers"], list) or not raw["providers"]:
+            raise ValueError("providers must be a non-empty list of provider ids")
+        if any(not isinstance(item, str) or not item.strip() for item in raw["providers"]):
+            raise ValueError("each entry in providers must be a non-empty string")
+        providers_list = list(dict.fromkeys(catalog.canonical_provider(item) for item in raw["providers"]))
+
+    account = validate_account(raw.get("account"))
+
+    scope_selectors = sum(x is not None for x in (provider, providers_list, account))
+    if scope_selectors > 1:
+        raise ValueError("specify at most one of provider, providers, or account")
+
     source = validate_source(raw.get("source"))
 
     default_action = "fallback" if provider is not None else "block"
@@ -400,12 +458,12 @@ def validate_policy(raw: object, *, policy_id: str | None = None) -> dict:
     if not isinstance(on_exceeded, str) or on_exceeded not in VALID_ACTIONS:
         raise ValueError(f"on_exceeded must be one of: {', '.join(sorted(VALID_ACTIONS))}")
     if on_exceeded == "fallback" and provider is None:
-        raise ValueError("on_exceeded='fallback' requires a provider scope (omit provider only with on_exceeded='block')")
+        raise ValueError("on_exceeded='fallback' requires a single provider scope")
 
     fallback_provider: str | None = None
     if raw.get("fallback_provider") is not None:
         if provider is None:
-            raise ValueError("fallback_provider requires a provider scope")
+            raise ValueError("fallback_provider requires a single provider scope")
         fp = raw["fallback_provider"]
         if not isinstance(fp, str) or not fp.strip():
             raise ValueError("fallback_provider must be a non-empty provider id")
@@ -427,6 +485,10 @@ def validate_policy(raw: object, *, policy_id: str | None = None) -> dict:
     }
     if provider is not None:
         out["provider"] = provider
+    if providers_list is not None:
+        out["providers"] = providers_list
+    if account is not None:
+        out["account"] = account
     if source is not None:
         out["source"] = source
     if fallback_provider is not None:
@@ -525,6 +587,27 @@ def window_bounds(rule: dict, *, now: float | None = None) -> tuple[float | None
     raise ValueError(f"unsupported window {window!r}")
 
 
+def provider_accounts(config: dict) -> dict[str, str]:
+    """Map canonical provider id -> lowercase account tag for providers that declare ``account:``."""
+    out: dict[str, str] = {}
+    providers_cfg = config.get("providers") or {}
+    if not isinstance(providers_cfg, dict):
+        return out
+    for key, block in providers_cfg.items():
+        if not isinstance(block, dict):
+            continue
+        raw_acc = block.get("account")
+        if isinstance(raw_acc, str) and raw_acc.strip():
+            out[catalog.canonical_provider(key)] = raw_acc.strip().lower()
+    return out
+
+
+def providers_for_account(config: dict, account: str) -> list[str]:
+    """Sorted canonical provider ids belonging to ``account``."""
+    target = account.strip().lower()
+    return sorted(pid for pid, acc in provider_accounts(config).items() if acc == target)
+
+
 def _raw_policies(config: dict) -> list[tuple[str | None, object]]:
     """Collect top-level ``cost_limits:`` entries plus any legacy inline ``providers.<id>.cost_limits``."""
     found: list[tuple[str | None, object]] = []
@@ -552,7 +635,9 @@ def _raw_policies(config: dict) -> list[tuple[str | None, object]]:
     return found
 
 
-def evaluate_policy(raw: object, *, policy_id: str | None = None, now: float | None = None) -> PolicyEvaluation:
+def evaluate_policy(
+    raw: object, *, policy_id: str | None = None, config: dict | None = None, now: float | None = None,
+) -> PolicyEvaluation:
     """Validate and evaluate a single policy against ``ledger.db``."""
     try:
         normalized = validate_policy(raw, policy_id=policy_id)
@@ -562,6 +647,17 @@ def evaluate_policy(raw: object, *, policy_id: str | None = None, now: float | N
 
     enabled = bool(normalized["enabled"])
     provider = normalized.get("provider")
+    providers_list = tuple(normalized.get("providers") or ())
+    account = normalized.get("account")
+    matched_providers: tuple[str, ...] = ()
+    spend_providers: list[str] | None = None
+    if account is not None:
+        matched_providers = tuple(providers_for_account(config or {}, account))
+        spend_providers = list(matched_providers)
+    elif providers_list:
+        matched_providers = providers_list
+        spend_providers = list(providers_list)
+
     source = normalized.get("source")
     source_filter = None
     cred_filter = None
@@ -578,6 +674,7 @@ def evaluate_policy(raw: object, *, policy_id: str | None = None, now: float | N
         start_ts, resets_at = window_bounds(rule, now=current)
         spend_row = ledger.spend(
             provider=provider,
+            providers=spend_providers,
             source=source_filter,
             credential=cred_filter,
             since=start_ts,
@@ -604,6 +701,9 @@ def evaluate_policy(raw: object, *, policy_id: str | None = None, now: float | N
     return PolicyEvaluation(
         policy_id=normalized["id"],
         provider=provider,
+        providers=providers_list,
+        account=account,
+        matched_providers=matched_providers,
         source=source,
         enabled=enabled,
         on_exceeded=normalized["on_exceeded"],
@@ -618,24 +718,42 @@ def evaluate_all(
     config: dict,
     *,
     provider: str | None = None,
+    account: str | None = None,
     source: str | None = None,
     now: float | None = None,
 ) -> list[PolicyEvaluation]:
-    """Evaluate all configured cost-limit policies, optionally filtered by provider/source."""
+    """Evaluate all configured cost-limit policies, optionally filtered by provider, account, or source."""
     raw_items = _raw_policies(config)
     if not raw_items:
         return []
     canon_provider = catalog.canonical_provider(provider) if provider is not None else None
+    norm_account = account.strip().lower() if isinstance(account, str) and account.strip() else None
     norm_source = source.strip().lower() if isinstance(source, str) and source.strip() else None
     results: list[PolicyEvaluation] = []
     for pid, raw in raw_items:
-        ev = evaluate_policy(raw, policy_id=pid, now=now)
-        if canon_provider is not None and ev.provider != canon_provider:
+        ev = evaluate_policy(raw, policy_id=pid, config=config, now=now)
+        if canon_provider is not None and ev.provider != canon_provider and canon_provider not in ev.matched_providers:
+            continue
+        if norm_account is not None and ev.account != norm_account:
             continue
         if norm_source is not None and ev.source != norm_source:
             continue
         results.append(ev)
     return results
+
+
+def _policy_applies_to_provider(raw: dict, canonical: str, accounts: dict[str, str], is_local_free: bool) -> bool:
+    raw_prov = raw.get("provider")
+    if raw_prov is not None:
+        return catalog.canonical_provider(str(raw_prov)) == canonical
+    raw_provs = raw.get("providers")
+    if isinstance(raw_provs, list):
+        return any(catalog.canonical_provider(str(p)) == canonical for p in raw_provs)
+    raw_acc = raw.get("account")
+    if isinstance(raw_acc, str) and raw_acc.strip():
+        return accounts.get(canonical) == raw_acc.strip().lower()
+    # Provider-less global/source policy applies to cloud/metered providers, never free local runtimes.
+    return not is_local_free
 
 
 def evaluate_for_routing(
@@ -645,10 +763,9 @@ def evaluate_for_routing(
     caller: CallerScope | None = None,
     now: float | None = None,
 ) -> ProviderDecision:
-    """Evaluate all provider-scoped policies matching ``(provider, caller)`` for route selection.
+    """Evaluate single-provider policies matching ``(provider, caller)`` for route selection.
 
-    More specific policies (``(source, provider)`` before ``(all-sources, provider)``) supply
-    their ``fallback_provider`` first; any exceeded ``block`` policy overrides ``fallback``.
+    Soft ``alert`` policies never alter routing. Any exceeded ``block`` policy wins over ``fallback``.
     """
     raw_items = _raw_policies(config)
     if not raw_items:
@@ -666,17 +783,16 @@ def evaluate_for_routing(
         raw_src = raw.get("source")
         if raw_src is not None and not scope.matches(str(raw_src).strip().lower()):
             continue
-        ev = evaluate_policy(raw, policy_id=pid, now=now)
+        ev = evaluate_policy(raw, policy_id=pid, config=config, now=now)
         if ev.error is None:
             matched.append(ev)
 
-    exceeded = [ev for ev in matched if ev.exceeded]
-    if not exceeded:
+    enforced = [ev for ev in matched if ev.exceeded and ev.on_exceeded != "alert"]
+    if not enforced:
         return ProviderDecision(exceeded=False, policies=tuple(matched))
 
-    # Most specific first (source+provider before provider-only); block wins over fallback.
-    exceeded.sort(key=lambda ev: ev.specificity, reverse=True)
-    blockers = [ev for ev in exceeded if ev.on_exceeded == "block"]
+    enforced.sort(key=lambda ev: ev.specificity, reverse=True)
+    blockers = [ev for ev in enforced if ev.on_exceeded == "block"]
     if blockers:
         return ProviderDecision(
             exceeded=True,
@@ -684,12 +800,12 @@ def evaluate_for_routing(
             blocking_policy=blockers[0],
             policies=tuple(matched),
         )
-    fallback_target = next((ev.fallback_provider for ev in exceeded if ev.fallback_provider), None)
+    fallback_target = next((ev.fallback_provider for ev in enforced if ev.fallback_provider), None)
     return ProviderDecision(
         exceeded=True,
         action="fallback",
         fallback_provider=fallback_target,
-        blocking_policy=exceeded[0],
+        blocking_policy=enforced[0],
         policies=tuple(matched),
     )
 
@@ -703,42 +819,76 @@ def evaluate_for_execution(
 ) -> PolicyEvaluation | None:
     """Return the blocking PolicyEvaluation for a request targeting ``provider`` from ``caller``, or None.
 
-    Checks provider-scoped policies (matching ``provider`` + ``caller``) AND provider-less policies
-    (source-only and global caps, which apply to cloud/metered providers and never block free local
-    ``omlx``/``media`` routes).
+    Checks single-provider, provider-list, account-group, source-only, and global policies.
+    Soft ``on_exceeded: alert`` policies never block requests.
     """
     raw_items = _raw_policies(config)
     if not raw_items:
         return None
     canonical = catalog.canonical_provider(provider)
     scope = caller or CallerScope()
+    accounts = provider_accounts(config)
     is_local_free = canonical in _LOCAL_FREE_PROVIDERS
 
     exceeded: list[PolicyEvaluation] = []
     for pid, raw in raw_items:
         if not isinstance(raw, dict):
             continue
-        raw_prov = raw.get("provider")
-        if raw_prov is not None:
-            if catalog.canonical_provider(str(raw_prov)) != canonical:
-                continue
-        elif is_local_free:
+        if not _policy_applies_to_provider(raw, canonical, accounts, is_local_free):
             continue
         raw_src = raw.get("source")
         if raw_src is not None and not scope.matches(str(raw_src).strip().lower()):
             continue
-        ev = evaluate_policy(raw, policy_id=pid, now=now)
-        if ev.exceeded:
+        ev = evaluate_policy(raw, policy_id=pid, config=config, now=now)
+        if ev.exceeded and ev.on_exceeded != "alert":
             exceeded.append(ev)
 
     if not exceeded:
         return None
-    # Prefer most specific exceeded policy (and block over fallback) for the error message.
     exceeded.sort(key=lambda ev: (ev.on_exceeded == "block", ev.specificity), reverse=True)
     return exceeded[0]
 
 
+def check_post_request_alerts(
+    provider: str | None,
+    config: dict,
+    *,
+    caller: CallerScope | None = None,
+    config_path: Path | None = None,
+    now: float | None = None,
+    async_dispatch: bool = True,
+) -> list[dict]:
+    """Check all matching policies after a request is recorded and emit deduplicated CloudEvent alerts."""
+    if not provider:
+        return []
+    raw_items = _raw_policies(config)
+    if not raw_items:
+        return []
+    canonical = catalog.canonical_provider(provider)
+    scope = caller or CallerScope()
+    accounts = provider_accounts(config)
+    is_local_free = canonical in _LOCAL_FREE_PROVIDERS
+    fired: list[dict] = []
+
+    for pid, raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        if not _policy_applies_to_provider(raw, canonical, accounts, is_local_free):
+            continue
+        raw_src = raw.get("source")
+        if raw_src is not None and not scope.matches(str(raw_src).strip().lower()):
+            continue
+        ev = evaluate_policy(raw, policy_id=pid, config=config, now=now)
+        if ev.exceeded:
+            event = alerts.emit_cost_limit_alert(
+                ev, config, config_path=config_path, now=now, async_dispatch=async_dispatch,
+            )
+            if event is not None:
+                fired.append(event)
+    return fired
+
+
 def provider_summary(provider: str, config: dict, *, now: float | None = None) -> list[dict] | None:
-    """Evaluated policies scoped to ``provider`` for ``GET /admin/api/providers``, or None when none exist."""
+    """Evaluated policies covering ``provider`` (direct or via account/group) for ``GET /admin/api/providers``."""
     policies = evaluate_all(config, provider=provider, now=now)
     return [p.to_dict() for p in policies] if policies else None

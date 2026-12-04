@@ -159,17 +159,21 @@ providers:
   #   auth_login: false              # optional kill switch for browser SSO
 
 # Optional cost-limit policies evaluated against ledger.db.
-# Each policy may scope by `provider`, `source` (consumer name, "admin",
-# "legacy", "credential:<id>", or "peer:<node>"), both, or neither (global).
+# Each policy may scope by `provider`, `providers` (list), `account` (grouping
+# providers that set `account: personal` / `account: gtlabs`), `source`
+# (consumer name, "admin", "legacy", "credential:<id>", or "peer:<node>"),
+# or neither (global).
 # Supported windows: rolling_hours (hours), rolling_days (days), calendar_day,
 # calendar_week (week_start), calendar_month (reset_day 1..31),
 # interval (interval_days + anchor_date YYYY-MM-DD), lifetime (optional since).
 # All calendar/interval/lifetime rules accept an optional IANA `timezone`.
 # Actions (`on_exceeded`):
-#   fallback -> (provider-scoped policies, default) bare model names/aliases
-#               step over to `fallback_provider` or next ranked provider;
-#               pinned routes (or no backup) return 429 cost_limit_exceeded
-#   block    -> refuse with 429 cost_limit_exceeded (default without provider)
+#   fallback -> (single-provider policies) bare model names/aliases step over
+#               to `fallback_provider` or next ranked provider; pinned routes
+#               (or no backup) return 429 cost_limit_exceeded
+#   block    -> refuse with 429 cost_limit_exceeded and emit an alert
+#   alert    -> soft limit: emit a deduplicated CloudEvents 1.0 alert once per
+#               window without blocking or rerouting traffic
 # Managed via GET/PUT/DELETE /admin/api/cost-limits/{id}.
 # cost_limits:
 #   - id: google-monthly
@@ -177,32 +181,35 @@ providers:
 #     on_exceeded: fallback
 #     fallback_provider: openrouter
 #     rules:
-#       - label: 24h cap
-#         window: rolling_hours
-#         hours: 24
-#         limit_usd: 10.0
-#       - label: Monthly budget
-#         window: calendar_month
+#       - window: calendar_month
 #         reset_day: 1
 #         timezone: America/New_York
-#         limit_usd: 80.0
-#   - id: app-monthly
-#     source: example
+#         limit_usd: 100.0
+#   - id: personal-monthly-soft
+#     account: personal
+#     on_exceeded: alert
+#     rules:
+#       - window: calendar_month
+#         timezone: America/New_York
+#         limit_usd: 200.0
+#   - id: personal-monthly-hard
+#     account: personal
 #     on_exceeded: block
 #     rules:
 #       - window: calendar_month
 #         timezone: America/New_York
-#         limit_usd: 25.0
-#   - id: app-google-cycle
-#     source: example
-#     provider: google
-#     on_exceeded: fallback
-#     fallback_provider: openrouter
-#     rules:
-#       - window: interval
-#         interval_days: 30
-#         anchor_date: "2026-12-01"
-#         limit_usd: 15.0
+#         limit_usd: 500.0
+#
+# Optional alert publishing (CNCF CloudEvents 1.0). Persisted in ledger.db and
+# exposed at GET /admin/api/alerts (?format=ndjson for pi-jobs watch triggers)
+# and GET /admin/api/alerts/stream (SSE). Managed via /admin/api/alerts/config.
+# alerts:
+#   macos_notification: true
+#   webhooks:
+#     - id: pi-jobs-cost-alerts
+#       url: http://127.0.0.1:8790/api/hooks/12
+#       bearer_token_file: ~/.config/model-gateway/secrets/pi-jobs-hook.token
+#   # command: /path/to/notify.sh
 
 # Runtime-local model overlay. Same schema as machine-local model-info.json
 # `llm` entries; merged on top of that catalog (overlay wins on id clash).

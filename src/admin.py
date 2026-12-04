@@ -15,7 +15,7 @@ import httpx
 import yaml
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from src.auth import (
     admin_writes_enabled,
@@ -43,7 +43,7 @@ from src.providers import (
     routable_ids,
     snapshot_registry as snapshot_provider_registry,
 )
-from src import bundle, chatgpt_auth, config_io, cost_limits, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, shipped
+from src import alerts, bundle, chatgpt_auth, config_io, cost_limits, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, shipped
 from src.version import CAPABILITIES, VERSION
 
 log = logging.getLogger("model-gateway")
@@ -910,15 +910,17 @@ async def admin_upsert_provider(provider_id: str, request: Request):
             or requested_url.rstrip("/") != current_url.rstrip("/")
             or (protocol is not None and protocol != current_protocol)
             or body.get("default_headers") is not None
+            or "account" in body
         ):
             raise HTTPException(
                 status_code=403,
-                detail="Only a full admin can change an existing provider's endpoint, protocol, or headers",
+                detail="Only a full admin can change an existing provider's endpoint, protocol, headers, or account",
             )
         # Write back only what is already effective, never request values.
         base_url, protocol = current_url, None
 
     names_before = set(_catalog_names())
+    account_kwargs = {"account": body.get("account")} if "account" in body else {}
     try:
         result, reload_error = _apply_registry_mutation(lambda: config_io.upsert_provider(
             provider_id,
@@ -926,6 +928,7 @@ async def admin_upsert_provider(provider_id: str, request: Request):
             api_key=body.get("api_key"),
             protocol=protocol,
             default_headers=body.get("default_headers"),
+            **account_kwargs,
         ), extra_paths=lambda: (
             # Setting writes the key file; clearing may delete the provider's own one.
             [path for path in [config_io.api_key_file_target(provider_id)] if path]
@@ -967,13 +970,16 @@ async def admin_delete_provider(provider_id: str, request: Request):
 
 @router.get("/admin/api/cost-limits")
 async def admin_list_cost_limits(request: Request):
-    """List all cost-limit policies with live spend evaluation. Optional filters: provider, source."""
+    """List all cost-limit policies with live spend evaluation. Optional filters: provider, account, source."""
     require_admin_auth(request)
     import src.providers as providers_mod
 
     provider = request.query_params.get("provider") or None
+    account = request.query_params.get("account") or None
     source = request.query_params.get("source") or None
-    policies = cost_limits.evaluate_all(providers_mod._load_config(), provider=provider, source=source)
+    policies = cost_limits.evaluate_all(
+        providers_mod._load_config(), provider=provider, account=account, source=source,
+    )
     return {"cost_limits": [p.to_dict() for p in policies]}
 
 
@@ -995,7 +1001,7 @@ async def admin_get_cost_limit(policy_id: str, request: Request):
 
 @router.put("/admin/api/cost-limits/{policy_id}")
 async def admin_put_cost_limit(policy_id: str, request: Request):
-    """Create or replace a cost-limit policy (per-provider, per-source, per-(source, provider), or global)."""
+    """Create or replace a cost-limit policy (per-provider, per-account, per-source, or global)."""
     require_admin_auth(request)
     require_admin_writes()
     try:
@@ -1012,7 +1018,9 @@ async def admin_put_cost_limit(policy_id: str, request: Request):
         return _bad_request(str(exc))
     if reload_error is not None:
         return _bad_request(f"Provider registry update rejected: {reload_error}")
-    evaluated = cost_limits.evaluate_policy(saved)
+    import src.providers as providers_mod
+
+    evaluated = cost_limits.evaluate_policy(saved, config=providers_mod._load_config())
     return {"cost_limit": evaluated.to_dict(), "reloaded": True}
 
 
@@ -1032,6 +1040,125 @@ async def admin_delete_cost_limit(policy_id: str, request: Request):
     if reload_error is not None:
         return _bad_request(f"Provider registry update rejected: {reload_error}")
     return {**result, "reloaded": True}
+
+
+@router.get("/admin/api/alerts")
+async def admin_list_alerts(request: Request):
+    """List persisted CloudEvents 1.0 alerts (JSON, or ``?format=ndjson`` for pi-jobs watch triggers)."""
+    require_admin_auth(request)
+    try:
+        limit = int(request.query_params.get("limit", "50"))
+    except ValueError:
+        return _bad_request("limit must be an integer")
+    unacked = request.query_params.get("unacknowledged", "").strip().lower() in ("1", "true", "yes")
+    since_raw = request.query_params.get("since")
+    since = None
+    if since_raw is not None and since_raw.strip():
+        try:
+            since = float(since_raw)
+        except ValueError:
+            return _bad_request("since must be an epoch timestamp in seconds")
+    events = ledger.list_alerts(limit=limit, unacknowledged_only=unacked, since=since)
+    fmt = request.query_params.get("format", "json").strip().lower()
+    if fmt == "ndjson":
+        lines = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events)
+        return Response(content=(lines + "\n") if lines else "", media_type="application/x-ndjson")
+    return {"alerts": events}
+
+
+@router.get("/admin/api/alerts/stream")
+async def admin_stream_alerts(request: Request):
+    """Real-time Server-Sent Events (SSE) stream of CloudEvents 1.0 alerts."""
+    require_admin_auth(request)
+    sub = alerts.subscribe()
+    _, queue = sub
+
+    async def event_stream():
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=25.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"id: {event.get('id', '')}\nevent: {event.get('type', 'alert')}\ndata: {json.dumps(event)}\n\n"
+        finally:
+            alerts.unsubscribe(sub)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@router.get("/admin/api/alerts/config")
+async def admin_get_alerts_config(request: Request):
+    """Return masked alert delivery configuration (macOS notifications, webhooks, command)."""
+    require_admin_auth(request)
+    import src.providers as providers_mod
+
+    return {"alerts": alerts.masked_alerts_config(providers_mod._load_config())}
+
+
+@router.put("/admin/api/alerts/config")
+async def admin_put_alerts_config(request: Request):
+    """Update alert delivery configuration (macos_notification, webhooks, command)."""
+    require_admin_auth(request)
+    require_admin_writes()
+    try:
+        body = await request.json()
+    except Exception:
+        return _bad_request("Invalid JSON body")
+    if body is not None and not isinstance(body, dict):
+        return _bad_request("Body must be a JSON object or null")
+    payload = body.get("alerts") if isinstance(body, dict) and set(body) == {"alerts"} else body
+    try:
+        saved, reload_error = _apply_registry_mutation(
+            lambda: config_io.set_alerts_config(payload),
+        )
+    except (ValueError, OSError) as exc:
+        return _bad_request(str(exc))
+    if reload_error is not None:
+        return _bad_request(f"Provider registry update rejected: {reload_error}")
+    return {"alerts": saved, "reloaded": True}
+
+
+@router.post("/admin/api/alerts/test")
+async def admin_test_alert(request: Request):
+    """Emit a test CloudEvent through all configured alert sinks."""
+    require_admin_auth(request)
+    require_admin_writes()
+    message = None
+    try:
+        raw = await request.body()
+        if raw.strip():
+            body = json.loads(raw)
+            if isinstance(body, dict) and isinstance(body.get("message"), str):
+                message = body["message"]
+    except Exception:
+        return _bad_request("Invalid JSON body")
+    import src.providers as providers_mod
+
+    result = await run_in_threadpool(
+        lambda: alerts.send_test_alert(
+            providers_mod._load_config(), config_path=providers_mod.CONFIG_PATH, message=message,
+        )
+    )
+    return result
+
+
+@router.post("/admin/api/alerts/{alert_id:path}/ack")
+async def admin_ack_alert(alert_id: str, request: Request):
+    """Acknowledge a stored alert by its CloudEvents id."""
+    require_admin_auth(request)
+    require_admin_writes()
+    if not ledger.acknowledge_alert(alert_id):
+        return _bad_request(f"Alert {alert_id!r} not found", status=404)
+    return {"acknowledged": alert_id}
 
 
 @router.post("/admin/api/providers/{provider_id}/validate")
