@@ -1,4 +1,4 @@
-"""Tests for per-provider cost limits (rolling, calendar, interval, lifetime) and fallbacks."""
+"""Tests for unified cost-limit policies (provider, source, source+provider, global) and fallbacks."""
 
 import json
 from datetime import datetime
@@ -12,10 +12,22 @@ from fastapi.testclient import TestClient
 from src import cost_limits, directory, ledger, providers, server, shipped
 
 ADMIN = {"Authorization": "Bearer admin"}
+PI = {"Authorization": "Bearer pi-key"}
+MYAI = {"Authorization": "Bearer myai-key"}
+MYAI_STAGING = {"Authorization": "Bearer myai-staging-key"}
+DESSECKER = {"Authorization": "Bearer dessecker-key"}
 _RealAsyncClient = httpx.AsyncClient
 
 
-def _record_spend(provider: str, cost_usd: float, *, ts: float | None = None, model: str = "gemini-4-neon-google"):
+def _record_spend(
+    provider: str,
+    cost_usd: float,
+    *,
+    ts: float | None = None,
+    model: str = "gemini-4-neon-google",
+    caller_source: str | None = "admin",
+    caller_credential: str | None = None,
+):
     ledger.init()
     with ledger._connect() as conn:
         ledger._ensure_schema(conn)
@@ -24,10 +36,18 @@ def _record_spend(provider: str, cost_usd: float, *, ts: float | None = None, mo
             INSERT INTO requests (
                 id, ts, endpoint, method, model, provider, provider_model_id,
                 status, latency_ms, is_stream, input_tokens, output_tokens,
-                usage_reported, cost_usd, pricing_complete
-            ) VALUES (hex(randomblob(8)), ?, '/v1/chat/completions', 'POST', ?, ?, ?, 200, 10, 0, 100, 50, 1, ?, 1)
+                usage_reported, cost_usd, pricing_complete, caller_source, caller_credential
+            ) VALUES (hex(randomblob(8)), ?, '/v1/chat/completions', 'POST', ?, ?, ?, 200, 10, 0, 100, 50, 1, ?, 1, ?, ?)
             """,
-            (ts if ts is not None else datetime.now().timestamp(), model, provider, model, cost_usd),
+            (
+                ts if ts is not None else datetime.now().timestamp(),
+                model,
+                provider,
+                model,
+                cost_usd,
+                caller_source,
+                caller_credential,
+            ),
         )
 
 
@@ -48,7 +68,9 @@ def _snapshot(corrections):
         {
             "google": {"models": {"gemini-4-neon": neon}},
             "openrouter": {"models": {"google/gemini-4-neon": {**neon, "id": "google/gemini-4-neon"}}},
-            "fireworks-ai": {"models": {"accounts/fireworks/models/gemini-4-neon": {**neon, "id": "accounts/fireworks/models/gemini-4-neon"}}},
+            "fireworks-ai": {
+                "models": {"accounts/fireworks/models/gemini-4-neon": {**neon, "id": "accounts/fireworks/models/gemini-4-neon"}}
+            },
         },
         {"google/gemini-4-neon": {"name": "Gemini 4 Neon", "release_date": "2026-11-18"}},
         corrections,
@@ -56,33 +78,65 @@ def _snapshot(corrections):
     )
 
 
-def _configure(monkeypatch, tmp_path, *, google_limits=None, openrouter_limits=None, include_openrouter=True, include_fireworks=False):
+def _configure(
+    monkeypatch,
+    tmp_path,
+    *,
+    policies=None,
+    google_inline_limits=None,
+    include_openrouter=True,
+    include_fireworks=False,
+    include_local=False,
+):
     corrections = directory.load_corrections()
     snapshot = _snapshot(corrections)
     provider_cfg: dict = {
         "google": {
             "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
             "api_key": "google-secret-key",
-            **({"cost_limits": google_limits} if google_limits is not None else {}),
+            **({"cost_limits": google_inline_limits} if google_inline_limits is not None else {}),
         }
     }
     if include_openrouter:
         provider_cfg["openrouter"] = {
             "base_url": "https://openrouter.ai/api/v1",
             "api_key": "openrouter-secret-key",
-            **({"cost_limits": openrouter_limits} if openrouter_limits is not None else {}),
         }
     if include_fireworks:
         provider_cfg["fireworks"] = {
             "base_url": "https://api.fireworks.ai/inference/v1",
             "api_key": "fireworks-secret-key",
         }
+    cfg: dict = {
+        "auth": {
+            "admin_keys": ["admin"],
+            "consumer_credentials": [
+                {"id": "pi-runtime", "consumer": "pi", "key": "pi-key", "namespaces": ["pi"], "permissions": ["profiles:invoke"], "allow_direct_models": True},
+                {"id": "myai-runtime", "consumer": "myai", "key": "myai-key", "namespaces": ["myai"], "permissions": ["profiles:invoke"], "allow_direct_models": True},
+                {"id": "myai-staging", "consumer": "myai", "key": "myai-staging-key", "namespaces": ["myai"], "permissions": ["profiles:invoke"], "allow_direct_models": True},
+                {"id": "dessecker-runtime", "consumer": "dessecker", "key": "dessecker-key", "namespaces": ["myai"], "permissions": ["profiles:invoke"], "allow_direct_models": True},
+            ],
+        },
+        "providers": provider_cfg,
+    }
+    if policies is not None:
+        cfg["cost_limits"] = policies
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(
-        yaml.safe_dump({"auth": {"admin_keys": ["admin"]}, "providers": provider_cfg}, sort_keys=False)
-    )
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    llm_rows = []
+    if include_local:
+        llm_rows.append(
+            {
+                "name": "local-tiny",
+                "provider": "omlx",
+                "provider_model_id": "local-tiny",
+                "omlx_id": "local-tiny",
+                "context": 8192,
+                "max_output_tokens": 1024,
+            }
+        )
     info_path = tmp_path / "model-info.json"
-    info_path.write_text(json.dumps({"llm": []}))
+    info_path.write_text(json.dumps({"llm": llm_rows}))
     monkeypatch.setattr(providers, "CONFIG_PATH", cfg_path)
     monkeypatch.setattr(providers, "MODEL_INFO_PATH", info_path)
     monkeypatch.setattr(shipped, "_packaged", lambda: {})
@@ -96,21 +150,45 @@ def _configure(monkeypatch, tmp_path, *, google_limits=None, openrouter_limits=N
     providers.reload()
 
 
+def _mock_transport(calls: list[tuple[str, str]]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        req_body = json.loads(request.content.decode())
+        calls.append((request.url.host, req_body["model"]))
+        if req_body.get("stream"):
+            sse = (
+                'data: {"id":"c1","object":"chat.completion.chunk","model":"' + req_body["model"] + '",'
+                '"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],'
+                '"usage":{"prompt_tokens":100000,"completion_tokens":100000,"total_tokens":200000}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": req_body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"from {request.url.host}"}, "finish_reason": "stop"}],
+                # 100k input @ $3/M ($0.30) + 100k output @ $15/M ($1.50) = $1.80
+                "usage": {"prompt_tokens": 100000, "completion_tokens": 100000, "total_tokens": 200000},
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
 # ── Window boundary math & validation ────────────────────────────────────────
 
 
 def test_window_bounds_rolling_calendar_interval_and_lifetime():
     tz = ZoneInfo("America/New_York")
-    # Wednesday 2026-12-09 14:30:00 EST
     now = datetime(2026, 12, 9, 14, 30, 0, tzinfo=tz).timestamp()
 
     start, reset = cost_limits.window_bounds({"window": "rolling_hours", "hours": 6, "limit_usd": 5}, now=now)
-    assert start == pytest.approx(now - 6 * 3600)
-    assert reset is None
+    assert start == pytest.approx(now - 6 * 3600) and reset is None
 
     start, reset = cost_limits.window_bounds({"window": "rolling_days", "days": 7, "limit_usd": 20}, now=now)
-    assert start == pytest.approx(now - 7 * 86400)
-    assert reset is None
+    assert start == pytest.approx(now - 7 * 86400) and reset is None
 
     start, reset = cost_limits.window_bounds({"window": "calendar_day", "timezone": "America/New_York", "limit_usd": 5}, now=now)
     assert start == datetime(2026, 12, 9, 0, 0, 0, tzinfo=tz).timestamp()
@@ -122,14 +200,12 @@ def test_window_bounds_rolling_calendar_interval_and_lifetime():
     assert start == datetime(2026, 12, 7, 0, 0, 0, tzinfo=tz).timestamp()
     assert reset == datetime(2026, 12, 14, 0, 0, 0, tzinfo=tz).timestamp()
 
-    # Calendar month with reset_day=15 on Dec 9 -> started Nov 15, resets Dec 15
     start, reset = cost_limits.window_bounds(
         {"window": "calendar_month", "reset_day": 15, "timezone": "America/New_York", "limit_usd": 50}, now=now
     )
     assert start == datetime(2026, 11, 15, 0, 0, 0, tzinfo=tz).timestamp()
     assert reset == datetime(2026, 12, 15, 0, 0, 0, tzinfo=tz).timestamp()
 
-    # Calendar month with reset_day=31 in Feb 2026 (28 days) clamps cleanly
     feb_now = datetime(2026, 2, 20, 12, 0, 0, tzinfo=tz).timestamp()
     start, reset = cost_limits.window_bounds(
         {"window": "calendar_month", "reset_day": 31, "timezone": "America/New_York", "limit_usd": 50}, now=feb_now
@@ -137,7 +213,6 @@ def test_window_bounds_rolling_calendar_interval_and_lifetime():
     assert start == datetime(2026, 1, 31, 0, 0, 0, tzinfo=tz).timestamp()
     assert reset == datetime(2026, 2, 28, 0, 0, 0, tzinfo=tz).timestamp()
 
-    # 10-day repeating interval anchored at 2026-11-15 -> cycles: Nov 15..25, Nov 25..Dec 5, Dec 5..Dec 15
     start, reset = cost_limits.window_bounds(
         {"window": "interval", "interval_days": 10, "anchor_date": "2026-11-15", "timezone": "America/New_York", "limit_usd": 20},
         now=now,
@@ -145,80 +220,64 @@ def test_window_bounds_rolling_calendar_interval_and_lifetime():
     assert start == datetime(2026, 12, 5, 0, 0, 0, tzinfo=tz).timestamp()
     assert reset == datetime(2026, 12, 15, 0, 0, 0, tzinfo=tz).timestamp()
 
-    # Lifetime with and without `since`
     start, reset = cost_limits.window_bounds({"window": "lifetime", "limit_usd": 85}, now=now)
     assert start is None and reset is None
     start, reset = cost_limits.window_bounds(
         {"window": "lifetime", "since": "2026-12-01", "timezone": "America/New_York", "limit_usd": 85}, now=now
     )
-    assert start == datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp()
-    assert reset is None
+    assert start == datetime(2026, 12, 1, 0, 0, 0, tzinfo=tz).timestamp() and reset is None
 
 
-def test_validation_rejects_bad_cost_limits():
+def test_validation_rejects_invalid_policies():
     with pytest.raises(ValueError, match="non-empty list"):
-        cost_limits.validate_provider_cost_limits("google", {"rules": []})
+        cost_limits.validate_policy({"id": "bad", "provider": "google", "rules": []})
     with pytest.raises(ValueError, match="same provider"):
-        cost_limits.validate_provider_cost_limits(
-            "google", {"fallback_provider": "gemini", "rules": [{"window": "calendar_day", "limit_usd": 5}]}
+        cost_limits.validate_policy(
+            {"id": "bad", "provider": "google", "fallback_provider": "gemini", "rules": [{"window": "calendar_day", "limit_usd": 5}]}
         )
+    with pytest.raises(ValueError, match="requires a provider scope"):
+        cost_limits.validate_policy(
+            {"id": "bad", "source": "pi", "on_exceeded": "fallback", "rules": [{"window": "calendar_day", "limit_usd": 5}]}
+        )
+    with pytest.raises(ValueError, match="invalid source"):
+        cost_limits.validate_policy({"id": "bad", "source": "bad source!", "rules": [{"window": "calendar_day", "limit_usd": 5}]})
     with pytest.raises(ValueError, match="hours"):
-        cost_limits.validate_provider_cost_limits("google", {"rules": [{"window": "rolling_hours", "limit_usd": 5}]})
+        cost_limits.validate_policy({"id": "bad", "provider": "google", "rules": [{"window": "rolling_hours", "limit_usd": 5}]})
     with pytest.raises(ValueError, match="anchor_date"):
-        cost_limits.validate_provider_cost_limits(
-            "google", {"rules": [{"window": "interval", "interval_days": 14, "limit_usd": 10}]}
+        cost_limits.validate_policy(
+            {"id": "bad", "provider": "google", "rules": [{"window": "interval", "interval_days": 14, "limit_usd": 10}]}
         )
     with pytest.raises(ValueError, match="unknown timezone"):
-        cost_limits.validate_provider_cost_limits(
-            "google", {"rules": [{"window": "calendar_day", "timezone": "Mars/Phobos", "limit_usd": 5}]}
+        cost_limits.validate_policy(
+            {"id": "bad", "provider": "google", "rules": [{"window": "calendar_day", "timezone": "Mars/Phobos", "limit_usd": 5}]}
         )
     with pytest.raises(ValueError, match="positive number"):
-        cost_limits.validate_provider_cost_limits("google", {"rules": [{"window": "calendar_day", "limit_usd": 0}]})
+        cost_limits.validate_policy({"id": "bad", "provider": "google", "rules": [{"window": "calendar_day", "limit_usd": 0}]})
 
 
-# ── Routing, fallbacks, blocking, and endpoints ──────────────────────────────
+# ── Per-provider fallback & block ────────────────────────────────────────────
 
 
-def test_provider_cost_limit_fallback_and_pinned_block(monkeypatch, tmp_path):
+def test_provider_policy_fallback_across_endpoints_and_pinned_block(monkeypatch, tmp_path):
     _configure(
         monkeypatch,
         tmp_path,
-        google_limits={
-            "on_exceeded": "fallback",
-            "rules": [
-                {"label": "24h cap", "window": "rolling_hours", "hours": 24, "limit_usd": 5.0},
-                {"label": "Monthly cap", "window": "calendar_month", "limit_usd": 20.0},
-            ],
-        },
+        policies=[
+            {
+                "id": "google-caps",
+                "provider": "google",
+                "on_exceeded": "fallback",
+                "rules": [
+                    {"label": "24h cap", "window": "rolling_hours", "hours": 24, "limit_usd": 5.0},
+                    {"label": "Monthly cap", "window": "calendar_month", "limit_usd": 20.0},
+                ],
+            }
+        ],
     )
     calls: list[tuple[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        req_body = json.loads(request.content.decode())
-        calls.append((request.url.host, req_body["model"]))
-        if req_body.get("stream"):
-            sse = (
-                'data: {"id":"c1","object":"chat.completion.chunk","model":"' + req_body["model"] + '",'
-                '"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],'
-                '"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n'
-                "data: [DONE]\n\n"
-            )
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "model": req_body["model"],
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"from {request.url.host}"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
-            },
-        )
-
-    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=_mock_transport(calls), **kw))
     client = TestClient(server.app)
 
-    # Under limit ($2 spent in rolling 24h): bare name routes to Google.
     _record_spend("google", 2.0)
     r1 = client.post(
         "/v1/chat/completions",
@@ -228,9 +287,8 @@ def test_provider_cost_limit_fallback_and_pinned_block(monkeypatch, tmp_path):
     assert r1.status_code == 200
     assert calls[-1] == ("generativelanguage.googleapis.com", "gemini-4-neon")
 
-    # Exceed rolling 24h limit ($2 + $3.50 = $5.50 >= $5.00): bare name & alias fall back to OpenRouter
-    # across Chat Completions, Responses, and Messages.
-    _record_spend("google", 3.5)
+    # After r1 ($1.80 recorded) + $2.00 + $2.00 = $5.80 >= $5.00 -> bare & alias fall back to OpenRouter.
+    _record_spend("google", 2.0)
     for endpoint, payload in [
         ("/v1/chat/completions", {"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False}),
         ("/v1/chat/completions", {"model": "gneon", "messages": [{"role": "user", "content": "hi"}], "stream": False}),
@@ -241,51 +299,71 @@ def test_provider_cost_limit_fallback_and_pinned_block(monkeypatch, tmp_path):
         assert res.status_code == 200, f"{endpoint} failed: {res.text}"
         assert calls[-1] == ("openrouter.ai", "google/gemini-4-neon")
 
-    # /v1/models/canonical now labels gemini-4-neon as openrouter.
     canon = client.get("/v1/models/canonical?include=display_name", headers=ADMIN).json()["data"]
-    neon = next(row for row in canon if row["id"] == "gemini-4-neon")
-    assert neon["owned_by"] == "openrouter"
+    assert next(row for row in canon if row["id"] == "gemini-4-neon")["owned_by"] == "openrouter"
 
-    # Pinned gemini-4-neon-google refuses with 429 provider_cost_limit_exceeded instead of silently switching.
     pinned = client.post(
         "/v1/chat/completions",
         headers=ADMIN,
         json={"model": "gemini-4-neon-google", "messages": [{"role": "user", "content": "hi"}], "stream": False},
     )
     assert pinned.status_code == 429
-    assert pinned.headers["x-model-gateway-error-code"] == "provider_cost_limit_exceeded"
-    assert "24h cap" in pinned.json()["error"]["message"]
+    assert pinned.headers["x-model-gateway-error-code"] == "cost_limit_exceeded"
+    assert "google-caps" in pinned.json()["error"]["message"]
 
 
-def test_explicit_fallback_provider_overrides_default_ranking(monkeypatch, tmp_path):
-    # Default ranking is google -> fireworks -> openrouter.
-    # Setting fallback_provider: openrouter skips fireworks and goes straight to openrouter.
+def test_legacy_inline_provider_cost_limits_still_work(monkeypatch, tmp_path):
+    _configure(
+        monkeypatch,
+        tmp_path,
+        google_inline_limits={
+            "on_exceeded": "block",
+            "rules": [{"window": "calendar_day", "limit_usd": 1.0}],
+        },
+    )
+    _record_spend("google", 1.5)
+    client = TestClient(server.app)
+    res = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert res.status_code == 429
+    assert res.headers["x-model-gateway-error-code"] == "cost_limit_exceeded"
+    assert int(res.headers["retry-after"]) >= 1
+
+
+def test_explicit_fallback_provider_and_cycle_protection(monkeypatch, tmp_path):
     _configure(
         monkeypatch,
         tmp_path,
         include_openrouter=True,
         include_fireworks=True,
-        google_limits={
-            "on_exceeded": "fallback",
-            "fallback_provider": "openrouter",
-            "rules": [{"window": "lifetime", "limit_usd": 1.0}],
-        },
+        policies=[
+            {
+                "id": "g-to-or",
+                "provider": "google",
+                "on_exceeded": "fallback",
+                "fallback_provider": "openrouter",
+                "rules": [{"window": "lifetime", "limit_usd": 1.0}],
+            }
+        ],
     )
-    _record_spend("google", 1.25)
-    assert providers.base_model_route("gemini-4-neon") is None  # OpenRouter's gemini-4-neon answers as named
+    _record_spend("google", 1.5)
+    # Skips fireworks (which ranks ahead of openrouter) because fallback_provider is openrouter.
     assert providers.resolve_base_model("gemini-4-neon") == "gemini-4-neon"
 
-
-def test_on_exceeded_block_refuses_bare_name_instead_of_falling_back(monkeypatch, tmp_path):
+    # Now add a mutual fallback cycle where both google and openrouter are over limit -> returns 429, no infinite loop.
     _configure(
         monkeypatch,
         tmp_path,
-        google_limits={
-            "on_exceeded": "block",
-            "rules": [{"window": "calendar_day", "limit_usd": 1.0}],
-        },
+        policies=[
+            {"id": "g-to-or", "provider": "google", "on_exceeded": "fallback", "fallback_provider": "openrouter", "rules": [{"window": "lifetime", "limit_usd": 1.0}]},
+            {"id": "or-to-g", "provider": "openrouter", "on_exceeded": "fallback", "fallback_provider": "google", "rules": [{"window": "lifetime", "limit_usd": 1.0}]},
+        ],
     )
-    _record_spend("google", 1.50)
+    _record_spend("google", 2.0)
+    _record_spend("openrouter", 2.0)
     client = TestClient(server.app)
     res = client.post(
         "/v1/chat/completions",
@@ -293,100 +371,257 @@ def test_on_exceeded_block_refuses_bare_name_instead_of_falling_back(monkeypatch
         json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
     )
     assert res.status_code == 429
-    assert res.headers["x-model-gateway-error-code"] == "provider_cost_limit_exceeded"
-    assert int(res.headers["retry-after"]) >= 1
+    assert res.headers["x-model-gateway-error-code"] == "cost_limit_exceeded"
 
 
-def test_all_providers_over_limit_returns_429_not_404_and_avoids_cycles(monkeypatch, tmp_path):
+# ── Per-source, per-credential, per-(source, provider), and global caps ──────
+
+
+def test_per_source_provider_fallback_isolates_callers_and_records_real_spend(monkeypatch, tmp_path):
+    """When pi exceeds its (pi, google) limit, pi falls back to OpenRouter while myai still uses Google."""
     _configure(
         monkeypatch,
         tmp_path,
-        google_limits={
-            "on_exceeded": "fallback",
-            "fallback_provider": "openrouter",
-            "rules": [{"window": "lifetime", "limit_usd": 1.0}],
-        },
-        openrouter_limits={
-            "on_exceeded": "fallback",
-            "fallback_provider": "google",
-            "rules": [{"window": "lifetime", "limit_usd": 2.0}],
-        },
+        policies=[
+            {
+                "id": "pi-google-daily",
+                "source": "pi",
+                "provider": "google",
+                "on_exceeded": "fallback",
+                "fallback_provider": "openrouter",
+                "rules": [{"window": "rolling_hours", "hours": 24, "limit_usd": 1.5}],
+            }
+        ],
     )
-    _record_spend("google", 5.0)
-    _record_spend("openrouter", 5.0)
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=_mock_transport(calls), **kw))
     client = TestClient(server.app)
-    res = client.post(
+
+    # First pi request uses Google and records $1.80 in ledger.db under caller_source='pi', caller_credential='pi-runtime'.
+    r1 = client.post(
+        "/v1/chat/completions",
+        headers=PI,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r1.status_code == 200, r1.text
+    assert calls[-1] == ("generativelanguage.googleapis.com", "gemini-4-neon")
+
+    # Second pi request sees $1.80 >= $1.50 and automatically falls back to OpenRouter!
+    r2 = client.post(
+        "/v1/chat/completions",
+        headers=PI,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r2.status_code == 200, r2.text
+    assert calls[-1] == ("openrouter.ai", "google/gemini-4-neon")
+
+    # Meanwhile myai is unaffected and still routes to Google!
+    r3 = client.post(
+        "/v1/chat/completions",
+        headers=MYAI,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert r3.status_code == 200, r3.text
+    assert calls[-1] == ("generativelanguage.googleapis.com", "gemini-4-neon")
+
+    # /v1/models/canonical reflects each caller's active route!
+    pi_canon = next(r for r in client.get("/v1/models/canonical", headers=PI).json()["data"] if r["id"] == "gemini-4-neon")
+    myai_canon = next(r for r in client.get("/v1/models/canonical", headers=MYAI).json()["data"] if r["id"] == "gemini-4-neon")
+    assert pi_canon["owned_by"] == "openrouter"
+    assert myai_canon["owned_by"] == "google"
+
+
+def test_per_source_and_per_credential_block_caps(monkeypatch, tmp_path):
+    _configure(
+        monkeypatch,
+        tmp_path,
+        policies=[
+            {
+                "id": "dessecker-monthly",
+                "source": "dessecker",
+                "on_exceeded": "block",
+                "rules": [{"window": "calendar_month", "limit_usd": 10.0}],
+            },
+            {
+                "id": "myai-staging-cap",
+                "source": "credential:myai-staging",
+                "on_exceeded": "block",
+                "rules": [{"window": "lifetime", "limit_usd": 2.0}],
+            },
+        ],
+    )
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=_mock_transport(calls), **kw))
+    client = TestClient(server.app)
+
+    _record_spend("openrouter", 12.0, caller_source="dessecker", caller_credential="dessecker-runtime")
+    _record_spend("google", 3.0, caller_source="myai", caller_credential="myai-staging")
+
+    # dessecker is blocked across all providers (google AND openrouter).
+    d_res = client.post(
+        "/v1/chat/completions",
+        headers=DESSECKER,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert d_res.status_code == 429
+    assert "dessecker-monthly" in d_res.json()["error"]["message"]
+
+    # myai-staging credential is blocked, while myai-runtime (same consumer!) still succeeds.
+    st_res = client.post(
+        "/v1/chat/completions",
+        headers=MYAI_STAGING,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert st_res.status_code == 429
+    assert "myai-staging-cap" in st_res.json()["error"]["message"]
+
+    ok_res = client.post(
+        "/v1/chat/completions",
+        headers=MYAI,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert ok_res.status_code == 200
+
+
+def test_global_cap_blocks_cloud_but_allows_free_local_omlx(monkeypatch, tmp_path):
+    _configure(
+        monkeypatch,
+        tmp_path,
+        include_local=True,
+        policies=[
+            {
+                "id": "global-monthly",
+                "on_exceeded": "block",
+                "rules": [{"window": "calendar_month", "limit_usd": 5.0}],
+            }
+        ],
+    )
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=_mock_transport(calls), **kw))
+    client = TestClient(server.app)
+
+    _record_spend("google", 3.0, caller_source="pi")
+    _record_spend("openrouter", 3.0, caller_source="myai")
+
+    cloud = client.post(
         "/v1/chat/completions",
         headers=ADMIN,
         json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
     )
-    assert res.status_code == 429
-    assert res.headers["x-model-gateway-error-code"] == "provider_cost_limit_exceeded"
+    assert cloud.status_code == 429
+    assert "global-monthly" in cloud.json()["error"]["message"]
+
+    local = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "local-tiny", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert local.status_code == 200, local.text
 
 
-def test_rolling_window_ignores_old_spend_outside_window(monkeypatch, tmp_path):
+def test_block_policy_overrides_fallback_policy_on_same_provider(monkeypatch, tmp_path):
     _configure(
         monkeypatch,
         tmp_path,
-        google_limits={
-            "on_exceeded": "block",
-            "rules": [{"window": "rolling_hours", "hours": 24, "limit_usd": 5.0}],
-        },
+        policies=[
+            {"id": "google-fb", "provider": "google", "on_exceeded": "fallback", "rules": [{"window": "lifetime", "limit_usd": 1.0}]},
+            {"id": "pi-google-hard", "source": "pi", "provider": "google", "on_exceeded": "block", "rules": [{"window": "lifetime", "limit_usd": 1.0}]},
+        ],
     )
-    # Spend from 48 hours ago should not count against a 24h rolling window.
-    old_ts = datetime.now().timestamp() - 48 * 3600
-    _record_spend("google", 10.0, ts=old_ts)
-    status = cost_limits.evaluate_provider("google", providers._load_config())
-    assert status.exceeded is False
-    assert status.rules[0].spent_usd == 0.0
+    _record_spend("google", 2.0, caller_source="pi", caller_credential="pi-runtime")
+    client = TestClient(server.app)
+    res = client.post(
+        "/v1/chat/completions",
+        headers=PI,
+        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+    )
+    assert res.status_code == 429
+    assert "pi-google-hard" in res.json()["error"]["message"]
 
 
-# ── Admin API ────────────────────────────────────────────────────────────────
+def test_rolling_window_ignores_old_spend(monkeypatch, tmp_path):
+    _configure(
+        monkeypatch,
+        tmp_path,
+        policies=[{"id": "g-24h", "provider": "google", "on_exceeded": "block", "rules": [{"window": "rolling_hours", "hours": 24, "limit_usd": 5.0}]}],
+    )
+    _record_spend("google", 10.0, ts=datetime.now().timestamp() - 48 * 3600)
+    assert cost_limits.evaluate_for_execution("google", providers._load_config()) is None
 
 
-def test_admin_api_get_put_delete_provider_cost_limits(monkeypatch, tmp_path):
+# ── Unified Admin API (/admin/api/cost-limits) ───────────────────────────────
+
+
+def test_admin_api_cost_limits_crud_and_filters(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     monkeypatch.setenv("MODEL_GATEWAY_ADMIN_WRITES", "true")
     client = TestClient(server.app)
 
-    # Initially null
-    r0 = client.get("/admin/api/providers/google/cost-limits", headers=ADMIN)
-    assert r0.status_code == 200
-    assert r0.json() == {"provider": "google", "cost_limits": None}
+    assert client.get("/admin/api/cost-limits", headers=ADMIN).json() == {"cost_limits": []}
 
-    # Set limits via PUT
-    _record_spend("google", 3.25)
-    body = {
-        "on_exceeded": "fallback",
-        "fallback_provider": "openrouter",
-        "rules": [
-            {"label": "Daily rolling", "window": "rolling_hours", "hours": 24, "limit_usd": 5.0},
-            {"label": "Billing cycle", "window": "interval", "interval_days": 30, "anchor_date": "2026-12-01", "limit_usd": 25.0},
-        ],
-    }
-    r1 = client.put("/admin/api/providers/google/cost-limits", headers=ADMIN, json=body)
+    _record_spend("google", 3.25, caller_source="pi", caller_credential="pi-runtime")
+    _record_spend("openrouter", 4.0, caller_source="dessecker", caller_credential="dessecker-runtime")
+
+    # PUT per-(source, provider) policy
+    r1 = client.put(
+        "/admin/api/cost-limits/pi-google",
+        headers=ADMIN,
+        json={
+            "source": "pi",
+            "provider": "google",
+            "on_exceeded": "fallback",
+            "fallback_provider": "openrouter",
+            "rules": [
+                {"label": "Daily rolling", "window": "rolling_hours", "hours": 24, "limit_usd": 5.0},
+                {"label": "30-day cycle", "window": "interval", "interval_days": 30, "anchor_date": "2026-12-01", "limit_usd": 25.0},
+            ],
+        },
+    )
     assert r1.status_code == 200, r1.text
-    payload = r1.json()
-    assert payload["reloaded"] is True
-    assert payload["cost_limits"]["exceeded"] is False
-    assert payload["cost_limits"]["rules"][0]["spent_usd"] == pytest.approx(3.25)
-    assert payload["cost_limits"]["rules"][0]["remaining_usd"] == pytest.approx(1.75)
+    p1 = r1.json()["cost_limit"]
+    assert p1["id"] == "pi-google"
+    assert p1["source"] == "pi" and p1["provider"] == "google"
+    assert p1["rules"][0]["spent_usd"] == pytest.approx(3.25)
+    assert p1["rules"][0]["remaining_usd"] == pytest.approx(1.75)
 
-    # GET /admin/api/providers surfaces live cost_limits status
+    # PUT per-source policy (no provider)
+    r2 = client.put(
+        "/admin/api/cost-limits/dessecker-cap",
+        headers=ADMIN,
+        json={
+            "source": "dessecker",
+            "rules": [{"window": "calendar_month", "limit_usd": 10.0}],
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["cost_limit"]["on_exceeded"] == "block"
+    assert r2.json()["cost_limit"]["rules"][0]["spent_usd"] == pytest.approx(4.0)
+
+    # List all + filter by provider / source
+    all_rows = client.get("/admin/api/cost-limits", headers=ADMIN).json()["cost_limits"]
+    assert {row["id"] for row in all_rows} == {"pi-google", "dessecker-cap"}
+    by_prov = client.get("/admin/api/cost-limits?provider=google", headers=ADMIN).json()["cost_limits"]
+    assert [row["id"] for row in by_prov] == ["pi-google"]
+    by_src = client.get("/admin/api/cost-limits?source=dessecker", headers=ADMIN).json()["cost_limits"]
+    assert [row["id"] for row in by_src] == ["dessecker-cap"]
+
+    # GET single policy & 404 for unknown
+    assert client.get("/admin/api/cost-limits/pi-google", headers=ADMIN).status_code == 200
+    assert client.get("/admin/api/cost-limits/nope", headers=ADMIN).status_code == 404
+
+    # GET /admin/api/providers includes google's policies summary
     provs = {p["id"]: p for p in client.get("/admin/api/providers", headers=ADMIN).json()["providers"]}
-    assert provs["google"]["cost_limits"]["on_exceeded"] == "fallback"
+    assert [p["id"] for p in provs["google"]["cost_limits"]] == ["pi-google"]
     assert provs["openrouter"]["cost_limits"] is None
 
-    # Invalid rule rejected with 400
-    bad = client.put(
-        "/admin/api/providers/google/cost-limits",
+    # Invalid payload returns 400
+    assert client.put(
+        "/admin/api/cost-limits/bad",
         headers=ADMIN,
-        json={"rules": [{"window": "rolling_hours", "limit_usd": -1}]},
-    )
-    assert bad.status_code == 400
+        json={"source": "pi", "on_exceeded": "fallback", "rules": [{"window": "calendar_day", "limit_usd": 5}]},
+    ).status_code == 400
 
-    # DELETE clears limits
-    r2 = client.delete("/admin/api/providers/google/cost-limits", headers=ADMIN)
-    assert r2.status_code == 200
-    assert r2.json()["cost_limits"] is None
-    assert client.get("/admin/api/providers/google/cost-limits", headers=ADMIN).json()["cost_limits"] is None
+    # DELETE removes policy
+    d1 = client.delete("/admin/api/cost-limits/pi-google", headers=ADMIN)
+    assert d1.status_code == 200 and d1.json()["deleted"] == "pi-google"
+    assert client.delete("/admin/api/cost-limits/pi-google", headers=ADMIN).status_code == 404

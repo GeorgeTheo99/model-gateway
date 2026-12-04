@@ -2032,7 +2032,7 @@ def _redirect_retired_model(request: Request, body: dict, *, plan: bool = False)
             return model  # the catalog changed since the request was authorized; serve nothing new
         request.state.model_redirect = (model, successor)
     else:
-        successor = base_model_route(model, accept=_route_acceptor(request, plan=plan))
+        successor = base_model_route(model, accept=_route_acceptor(request, plan=plan), caller=_caller_scope(request))
         if successor is None:
             return model
         request.state.base_route = (model, successor)
@@ -2164,6 +2164,20 @@ def _usage_owner(request: Request) -> str | None:
     return f"consumer:{principal.credential_id}" if principal is not None else identity.kind
 
 
+def _caller_scope(request: Request) -> cost_limits.CallerScope:
+    """Identify the caller's source (consumer/key kind/peer) and credential id for cost limits."""
+    peer = getattr(request.state, "federation_source", None)
+    if peer:
+        return cost_limits.CallerScope(source=f"peer:{str(peer).strip().lower()}", credential=None)
+    identity = getattr(request.state, "auth_identity", None)
+    if identity is None:
+        return cost_limits.CallerScope()
+    principal = getattr(identity, "principal", None)
+    if principal is not None:
+        return cost_limits.CallerScope(source=principal.consumer, credential=principal.credential_id)
+    return cost_limits.CallerScope(source=identity.kind, credential=None)
+
+
 def _ledger_record(
     endpoint: str, method: str, model: str | None, provider: str | None,
     provider_model_id: str | None, status: int | None, latency_ms: int | None,
@@ -2171,6 +2185,7 @@ def _ledger_record(
     pricing_status: str = "unknown", error: str | None = None,
     profile_id: str | None = None, profile_namespace: str | None = None,
     profile_version: int | None = None, usage_tag: str | None = None, usage_owner: str | None = None,
+    caller_source: str | None = None, caller_credential: str | None = None,
 ) -> None:
     """Best-effort: normalize usage, estimate cost, insert a ledger row."""
     try:
@@ -2183,6 +2198,7 @@ def _ledger_record(
             profile_id=profile_id, profile_namespace=profile_namespace,
             profile_version=profile_version,
             usage_tag=usage_tag if usage_owner else None, usage_owner=usage_owner if usage_tag else None,
+            caller_source=caller_source, caller_credential=caller_credential,
         )
     except Exception as exc:  # noqa: BLE001 - ledger must never break requests
         log.warning("ledger record failed: %s", exc)
@@ -2251,7 +2267,13 @@ async def _ledger_response(request: Request, call_next, stream_done) -> tuple[Re
         pricing_status = "unknown"
     status = response.status_code
 
-    tagged = {"usage_tag": _usage_tag(request), "usage_owner": _usage_owner(request)}
+    caller = _caller_scope(request)
+    tagged = {
+        "usage_tag": _usage_tag(request),
+        "usage_owner": _usage_owner(request),
+        "caller_source": caller.source,
+        "caller_credential": caller.credential,
+    }
     if ctx.get("record_without_body"):
         _ledger_record(
             request.url.path, "POST", model, provider, provider_model_id,
@@ -2509,12 +2531,13 @@ def _label_by_serving_route(rows: list[dict], request: Request) -> None:
     so a plan model never reads as an API one. Profiles bind such names the same way.
     """
     accept = _route_acceptor(request, plan=True)
+    caller = _caller_scope(request)
     entries = {}
     for row in rows:
         if row["scope"] != "cloud":
             continue
         try:
-            route = providers.base_model_route(row["id"], accept=accept)
+            route = providers.base_model_route(row["id"], accept=accept, caller=caller)
         except Exception:  # noqa: BLE001 — a catalog that can't load never fails the listing; rows keep their names
             return
         if route is None:
@@ -3131,7 +3154,7 @@ async def _serve_responses(request: Request, body: dict, model: str):
         return thinking_error
 
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
-    cost_error = _cost_limit_error(info, _error_openai)
+    cost_error = _cost_limit_error(info, request, _error_openai)
     if cost_error is not None:
         return cost_error
     _inject_responses_instruction(body, info.system_instruction)
@@ -3535,17 +3558,19 @@ def _retry_after_base_route_exhausted(
     return retry_model
 
 
-_COST_LIMIT_CODE = "provider_cost_limit_exceeded"
+_COST_LIMIT_CODE = "cost_limit_exceeded"
 
 
-def _cost_limit_error(info, error_fn) -> JSONResponse | None:
-    """Refuse a request if its resolved provider has exceeded a configured cost limit."""
-    status = cost_limits.evaluate_provider(info.provider, providers._load_config())
-    if not status.exceeded:
+def _cost_limit_error(info, request: Request, error_fn) -> JSONResponse | None:
+    """Refuse a request if any matching cost-limit policy (provider, source, or global) is exceeded."""
+    blocking = cost_limits.evaluate_for_execution(
+        info.provider, providers._load_config(), caller=_caller_scope(request),
+    )
+    if blocking is None:
         return None
-    resp = error_fn(429, "rate_limit_error", status.error_message())
+    resp = error_fn(429, "rate_limit_error", blocking.error_message())
     resp.headers[_ERROR_CODE_HEADER] = _COST_LIMIT_CODE
-    retry_after = status.retry_after_seconds()
+    retry_after = blocking.retry_after_seconds()
     if retry_after is not None:
         resp.headers["Retry-After"] = str(retry_after)
     return resp
@@ -3587,7 +3612,7 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
 
     is_stream = body.get("stream", False)
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
-    cost_error = _cost_limit_error(info, _error_openai)
+    cost_error = _cost_limit_error(info, request, _error_openai)
     if cost_error is not None:
         return cost_error
     _, image_error = _prepare_images(body, model, info, "/v1/chat/completions", _error_openai)
@@ -4303,7 +4328,7 @@ async def _serve_messages(request: Request, body: dict, model: str):
         return thinking_error
 
     _set_ledger_ctx(request, model, info, is_stream=is_stream)
-    cost_error = _cost_limit_error(info, _error)
+    cost_error = _cost_limit_error(info, request, _error)
     if cost_error is not None:
         return cost_error
     _strip_gateway_controls(body)

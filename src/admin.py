@@ -965,59 +965,65 @@ async def admin_delete_provider(provider_id: str, request: Request):
     return result
 
 
-@router.get("/admin/api/providers/{provider_id}/cost-limits")
-async def admin_get_provider_cost_limits(provider_id: str, request: Request):
-    """Return configured per-provider cost limits and live spend against each window."""
-    principal = require_admin_or_scope(request, "providers:manage")
-    _require_provider_scope(principal, provider_id)
+@router.get("/admin/api/cost-limits")
+async def admin_list_cost_limits(request: Request):
+    """List all cost-limit policies with live spend evaluation. Optional filters: provider, source."""
+    require_admin_auth(request)
     import src.providers as providers_mod
 
-    canonical = canonical_provider(provider_id)
-    config = providers_mod._load_config()
-    if providers_mod._find_provider_location(config, canonical) is None:
-        return _bad_request(f"Provider {provider_id!r} is not configured", status=404)
-    status = cost_limits.evaluate_provider(canonical, config)
-    return {"provider": canonical, "cost_limits": status.to_dict()}
+    provider = request.query_params.get("provider") or None
+    source = request.query_params.get("source") or None
+    policies = cost_limits.evaluate_all(providers_mod._load_config(), provider=provider, source=source)
+    return {"cost_limits": [p.to_dict() for p in policies]}
 
 
-@router.put("/admin/api/providers/{provider_id}/cost-limits")
-async def admin_put_provider_cost_limits(provider_id: str, request: Request):
-    """Set or replace per-provider cost limits (rolling, calendar, interval, lifetime) and fallback action."""
+@router.get("/admin/api/cost-limits/{policy_id}")
+async def admin_get_cost_limit(policy_id: str, request: Request):
+    """Get one cost-limit policy by id with live spend evaluation."""
+    require_admin_auth(request)
+    import src.providers as providers_mod
+
+    try:
+        pid = cost_limits.validate_policy_id(policy_id)
+    except ValueError as exc:
+        return _bad_request(str(exc))
+    for policy in cost_limits.evaluate_all(providers_mod._load_config()):
+        if policy.policy_id == pid:
+            return {"cost_limit": policy.to_dict()}
+    return _bad_request(f"Cost-limit policy {policy_id!r} not found", status=404)
+
+
+@router.put("/admin/api/cost-limits/{policy_id}")
+async def admin_put_cost_limit(policy_id: str, request: Request):
+    """Create or replace a cost-limit policy (per-provider, per-source, per-(source, provider), or global)."""
     require_admin_auth(request)
     require_admin_writes()
     try:
         body = await request.json()
     except Exception:
         return _bad_request("Invalid JSON body")
-    if body is not None and not isinstance(body, dict):
-        return _bad_request("Body must be a JSON object or null")
-    # Accept either the cost_limits object directly or {"cost_limits": {...}}.
-    payload = body.get("cost_limits") if isinstance(body, dict) and set(body) == {"cost_limits"} else body
+    if not isinstance(body, dict):
+        return _bad_request("Body must be a JSON object")
     try:
-        result, reload_error = _apply_registry_mutation(
-            lambda: config_io.set_provider_cost_limits(provider_id, payload),
+        saved, reload_error = _apply_registry_mutation(
+            lambda: config_io.upsert_cost_limit(policy_id, body),
         )
-    except KeyError as exc:
-        return _bad_request(str(exc), status=404)
     except (ValueError, OSError) as exc:
         return _bad_request(str(exc))
     if reload_error is not None:
         return _bad_request(f"Provider registry update rejected: {reload_error}")
-    import src.providers as providers_mod
-
-    canonical = result["provider"]
-    evaluated = cost_limits.evaluate_provider(canonical, providers_mod._load_config())
-    return {"provider": canonical, "cost_limits": evaluated.to_dict(), "reloaded": True}
+    evaluated = cost_limits.evaluate_policy(saved)
+    return {"cost_limit": evaluated.to_dict(), "reloaded": True}
 
 
-@router.delete("/admin/api/providers/{provider_id}/cost-limits")
-async def admin_delete_provider_cost_limits(provider_id: str, request: Request):
-    """Remove per-provider cost limits."""
+@router.delete("/admin/api/cost-limits/{policy_id}")
+async def admin_delete_cost_limit(policy_id: str, request: Request):
+    """Delete a cost-limit policy by id."""
     require_admin_auth(request)
     require_admin_writes()
     try:
         result, reload_error = _apply_registry_mutation(
-            lambda: config_io.set_provider_cost_limits(provider_id, None),
+            lambda: config_io.delete_cost_limit(policy_id),
         )
     except KeyError as exc:
         return _bad_request(str(exc), status=404)
@@ -1025,7 +1031,7 @@ async def admin_delete_provider_cost_limits(provider_id: str, request: Request):
         return _bad_request(str(exc))
     if reload_error is not None:
         return _bad_request(f"Provider registry update rejected: {reload_error}")
-    return {"provider": result["provider"], "cost_limits": None, "reloaded": True}
+    return {**result, "reloaded": True}
 
 
 @router.post("/admin/api/providers/{provider_id}/validate")

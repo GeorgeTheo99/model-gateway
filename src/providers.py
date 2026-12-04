@@ -1186,14 +1186,17 @@ def unmatched_model_names(names: frozenset[str]) -> list[str]:
 
 
 @_registry_locked
-def resolve_base_model(model_id: str, *, locality: str | None = None, accept=None) -> str | None:
+def resolve_base_model(
+    model_id: str, *, locality: str | None = None, accept=None, caller: cost_limits.CallerScope | None = None,
+) -> str | None:
     """The available route for a base-model reference (docs/adr/0002-layered-model-catalog.md R1).
 
     Routes sharing ``base_model`` are tried in the owner's
     ``catalog.provider_preference`` order, then catalog order. ``locality``
     (``local_only``/``cloud_explicit``) keeps only local or only cloud routes. ``accept``
     (an entry predicate) leaves out routes the caller can't use. A ChatGPT plan that just
-    answered with a usage limit is passed over for a while.
+    answered with a usage limit, a provider whose credits are depleted, or a provider that
+    exceeded a ``fallback`` cost limit for ``caller`` is passed over.
     """
     models = _load_models()
     try:
@@ -1235,15 +1238,15 @@ def resolve_base_model(model_id: str, *, locality: str | None = None, accept=Non
             return None
         if not _availability_for_entry(name, entry)["available"]:
             return None
-        limit_status = cost_limits.evaluate_provider(provider, config)
-        if not limit_status.exceeded:
+        decision = cost_limits.evaluate_for_routing(provider, config, caller=caller)
+        if not decision.exceeded:
             return name
-        if limit_status.on_exceeded == "block":
+        if decision.action == "block":
             return name
         if first_over_limit is None:
             first_over_limit = name
-        if limit_status.fallback_provider:
-            for fb_entry in by_provider.get(limit_status.fallback_provider, ()):
+        if decision.fallback_provider:
+            for fb_entry in by_provider.get(decision.fallback_provider, ()):
                 chosen = pick(fb_entry)
                 if chosen is not None:
                     return chosen
@@ -1289,7 +1292,9 @@ def is_spot_route(model_id: str) -> bool:
 
 
 @_registry_locked
-def base_model_route(model_id: str, *, locality: str | None = None, accept=None) -> str | None:
+def base_model_route(
+    model_id: str, *, locality: str | None = None, accept=None, caller: cost_limits.CallerScope | None = None,
+) -> str | None:
     """The route serving ``model_id`` as a base-model reference, when it is not served as named.
 
     A name that is no route here, or a route named after its base model whose provider is
@@ -1308,11 +1313,12 @@ def base_model_route(model_id: str, *, locality: str | None = None, accept=None)
         and entry.get("name") == entry.get("base_model")
         and model_id in (entry.get("name"), entry.get("alias"))
     )
-    over_limit_fallback = (
-        availability["available"]
-        and is_bare_or_alias
-        and cost_limits.should_fallback(_canonical_provider(entry.get("provider")), _load_config())[0]
-    )
+    over_limit_fallback = False
+    if availability["available"] and is_bare_or_alias:
+        decision = cost_limits.evaluate_for_routing(
+            _canonical_provider(entry.get("provider")), _load_config(), caller=caller,
+        )
+        over_limit_fallback = decision.exceeded and decision.action == "fallback"
     ranked = (availability["available"] and is_bare_or_alias
               and ((entry.get("origin") or {}).get("profile") == "models.dev" or over_limit_fallback))
     if not ranked and (availability["available"] or availability["reason"] not in _REROUTABLE):
@@ -1335,7 +1341,11 @@ def base_model_route(model_id: str, *, locality: str | None = None, accept=None)
         if locality not in (None, entry_locality):
             return None
         locality = entry_locality
-    route = resolve_base_model(base, locality=locality, accept=accept)
+    route = (
+        resolve_base_model(base, locality=locality, accept=accept, caller=caller)
+        if caller is not None
+        else resolve_base_model(base, locality=locality, accept=accept)
+    )
     current_name = entry["name"] if entry is not None else model_id
     return route if route != current_name else None
 
@@ -1687,7 +1697,7 @@ def provider_status() -> list[dict]:
             "issues": issues,
             "warnings": _api_key_warnings(explicit_config, key_source),
             "pool_memberships": pool_memberships.get(provider, []),
-            "cost_limits": cost_limits.evaluate_provider(provider, config).to_dict(),
+            "cost_limits": cost_limits.provider_summary(provider, config),
         })
     return result
 

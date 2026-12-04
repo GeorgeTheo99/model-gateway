@@ -36,7 +36,7 @@ BUNDLE_FORMAT = 1
 _MAX_MEMBER_BYTES = 16 * 1024 * 1024
 _MEMBERS = ("manifest.json", "config.yaml", "model-info.json", "consumer-profiles-registry.json")
 _MACHINE_SECTIONS = ("auth", "federation", "exports", "profiles")
-_CONTENT_SECTIONS = ("providers", "workspaces", "pools", "models", "model_overrides", "model_fallbacks")
+_CONTENT_SECTIONS = ("providers", "workspaces", "pools", "models", "model_overrides", "model_fallbacks", "cost_limits")
 _SECRET_HEADER = re.compile(r"auth|key|token|secret|cookie|session", re.IGNORECASE)
 
 

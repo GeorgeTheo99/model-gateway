@@ -157,35 +157,52 @@ providers:
   #   auth_refresh: databricks-cli
   #   auth_profile: my-cli-profile   # optional; falls back to --host <base_url>
   #   auth_login: false              # optional kill switch for browser SSO
-  #
-  #   # cost_limits: optional per-provider spend caps evaluated against ledger.db.
-  #   # Any exceeded rule triggers `on_exceeded`:
-  #   #   fallback (default) -> bare model names/aliases step over to
-  #   #                         `fallback_provider` (if set) or the next ranked
-  #   #                         provider; pinned routes (or no backup) return 429
-  #   #   block              -> refuse with 429 provider_cost_limit_exceeded
-  #   # Supported windows: rolling_hours (hours), rolling_days (days),
-  #   # calendar_day, calendar_week (week_start), calendar_month (reset_day 1..31),
-  #   # interval (interval_days + anchor_date YYYY-MM-DD), lifetime (optional since).
-  #   # All calendar/interval/lifetime rules accept an optional IANA `timezone`.
-  #   cost_limits:
-  #     on_exceeded: fallback
-  #     fallback_provider: openrouter
-  #     rules:
-  #       - label: Daily cap
-  #         window: rolling_hours
-  #         hours: 24
-  #         limit_usd: 5.0
-  #       - label: Monthly billing cycle
-  #         window: calendar_month
-  #         reset_day: 1
-  #         timezone: America/New_York
-  #         limit_usd: 50.0
-  #       - label: 30-day cycle
-  #         window: interval
-  #         interval_days: 30
-  #         anchor_date: "2026-12-01"
-  #         limit_usd: 25.0
+
+# Optional cost-limit policies evaluated against ledger.db.
+# Each policy may scope by `provider`, `source` (consumer name, "admin",
+# "legacy", "credential:<id>", or "peer:<node>"), both, or neither (global).
+# Supported windows: rolling_hours (hours), rolling_days (days), calendar_day,
+# calendar_week (week_start), calendar_month (reset_day 1..31),
+# interval (interval_days + anchor_date YYYY-MM-DD), lifetime (optional since).
+# All calendar/interval/lifetime rules accept an optional IANA `timezone`.
+# Actions (`on_exceeded`):
+#   fallback -> (provider-scoped policies, default) bare model names/aliases
+#               step over to `fallback_provider` or next ranked provider;
+#               pinned routes (or no backup) return 429 cost_limit_exceeded
+#   block    -> refuse with 429 cost_limit_exceeded (default without provider)
+# Managed via GET/PUT/DELETE /admin/api/cost-limits/{id}.
+# cost_limits:
+#   - id: google-monthly
+#     provider: google
+#     on_exceeded: fallback
+#     fallback_provider: openrouter
+#     rules:
+#       - label: 24h cap
+#         window: rolling_hours
+#         hours: 24
+#         limit_usd: 10.0
+#       - label: Monthly budget
+#         window: calendar_month
+#         reset_day: 1
+#         timezone: America/New_York
+#         limit_usd: 80.0
+#   - id: app-monthly
+#     source: example
+#     on_exceeded: block
+#     rules:
+#       - window: calendar_month
+#         timezone: America/New_York
+#         limit_usd: 25.0
+#   - id: app-google-cycle
+#     source: example
+#     provider: google
+#     on_exceeded: fallback
+#     fallback_provider: openrouter
+#     rules:
+#       - window: interval
+#         interval_days: 30
+#         anchor_date: "2026-12-01"
+#         limit_usd: 15.0
 
 # Runtime-local model overlay. Same schema as machine-local model-info.json
 # `llm` entries; merged on top of that catalog (overlay wins on id clash).

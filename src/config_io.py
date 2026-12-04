@@ -539,36 +539,66 @@ def upsert_provider(
 
 
 @_write_transaction
-def set_provider_cost_limits(provider_id: str, raw_limits: dict | None) -> dict:
-    """Set or clear ``cost_limits`` on an existing provider in config.yaml."""
+def upsert_cost_limit(policy_id: str, raw_policy: dict) -> dict:
+    """Create or replace a unified cost-limit policy in top-level ``cost_limits`` of config.yaml."""
     from src import cost_limits as cost_limits_mod
-    from src.providers import _canonical_provider
 
-    canonical = _canonical_provider(provider_id)
-    if not canonical:
-        raise ValueError("provider_id is required")
-    normalized = cost_limits_mod.validate_provider_cost_limits(canonical, raw_limits)
+    normalized = cost_limits_mod.validate_policy(raw_policy, policy_id=policy_id)
+    pid = normalized["id"]
 
     config = load_config_full()
-    providers = config.get("providers") or {}
-    target_key = next(
-        (key for key in providers if _canonical_provider(key) == canonical and isinstance(providers[key], dict)),
-        None,
-    )
-    if target_key is None:
-        raise KeyError(f"Provider {provider_id!r} is not configured")
-
-    block = dict(providers[target_key])
-    if normalized is None:
-        block.pop("cost_limits", None)
+    existing = config.get("cost_limits")
+    if existing is None:
+        policies: list[dict] = []
+    elif isinstance(existing, list):
+        policies = [dict(item) for item in existing if isinstance(item, dict)]
+    elif isinstance(existing, dict):
+        policies = [{**dict(item), "id": str(key)} for key, item in existing.items() if isinstance(item, dict)]
     else:
-        block["cost_limits"] = normalized
-    providers[target_key] = block
-    config["providers"] = providers
+        raise ValueError("cost_limits in config.yaml must be a list of policies")
+
+    replaced = False
+    for idx, item in enumerate(policies):
+        if str(item.get("id") or "").strip().lower() == pid:
+            policies[idx] = normalized
+            replaced = True
+            break
+    if not replaced:
+        policies.append(normalized)
+    config["cost_limits"] = policies
 
     _backup(CONFIG_PATH)
     _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
-    return {"provider": canonical, "cost_limits": normalized}
+    return normalized
+
+
+@_write_transaction
+def delete_cost_limit(policy_id: str) -> dict:
+    """Delete a cost-limit policy by id from config.yaml."""
+    from src import cost_limits as cost_limits_mod
+
+    pid = cost_limits_mod.validate_policy_id(policy_id)
+    config = load_config_full()
+    existing = config.get("cost_limits")
+    if isinstance(existing, list):
+        policies = [dict(item) for item in existing if isinstance(item, dict)]
+    elif isinstance(existing, dict):
+        policies = [{**dict(item), "id": str(key)} for key, item in existing.items() if isinstance(item, dict)]
+    else:
+        policies = []
+
+    kept = [item for item in policies if str(item.get("id") or "").strip().lower() != pid]
+    if len(kept) == len(policies):
+        raise KeyError(f"Cost-limit policy {policy_id!r} not found")
+
+    if kept:
+        config["cost_limits"] = kept
+    else:
+        config.pop("cost_limits", None)
+
+    _backup(CONFIG_PATH)
+    _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
+    return {"deleted": pid}
 
 
 @_write_transaction

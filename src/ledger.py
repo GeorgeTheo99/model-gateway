@@ -43,6 +43,9 @@ _ADDITIVE_COLUMNS: dict[str, str] = {
     # what its requests cost (GET /v1/usage).
     "usage_tag": "TEXT",
     "usage_owner": "TEXT",
+    # Caller attribution for per-source cost limits (consumer name or key kind, plus optional credential id).
+    "caller_source": "TEXT",
+    "caller_credential": "TEXT",
 }
 
 
@@ -121,6 +124,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         if col not in cols:
             conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {decl}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_usage_tag ON requests(usage_owner, usage_tag, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_source_provider_ts ON requests(caller_source, provider, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_cred_provider_ts ON requests(caller_credential, provider, ts)")
 
 
 def init() -> None:
@@ -147,6 +152,8 @@ def record(
     profile_version: int | None = None,
     usage_tag: str | None = None,
     usage_owner: str | None = None,
+    caller_source: str | None = None,
+    caller_credential: str | None = None,
 ) -> str:
     """Insert one ledger row. Best-effort: logs and never raises.
 
@@ -166,8 +173,9 @@ def record(
                     cache_write_tokens, cache_write_1h_tokens, reasoning_tokens,
                     usage_reported, cost_usd, pricing_complete,
                     missing_pricing_classes, error,
-                    profile_id, profile_namespace, profile_version, usage_tag, usage_owner
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    profile_id, profile_namespace, profile_version, usage_tag, usage_owner,
+                    caller_source, caller_credential
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rid,
@@ -196,6 +204,8 @@ def record(
                     profile_version,
                     usage_tag,
                     usage_owner,
+                    caller_source,
+                    caller_credential,
                 ),
             )
     except Exception as exc:  # noqa: BLE001 - ledger must never break requests
@@ -529,25 +539,37 @@ def tagged_usage(owner: str, *, tag: str | None = None, tag_prefix: str | None =
     }
 
 
-def provider_spend(
-    provider: str,
+def spend(
     *,
+    provider: str | None = None,
+    source: str | None = None,
+    credential: str | None = None,
     since: float | None = None,
     until: float | None = None,
 ) -> dict:
-    """Total recorded spend for one canonical ``provider`` in ``[since, until)``.
+    """Total recorded spend filtered by any combination of provider, caller source/credential, and time window.
 
-    Uses ``idx_requests_provider_ts`` for fast lookups during request routing.
-    Returns ``{"cost_usd", "requests", "unpriced_requests"}``.
+    Uses ``(provider, ts)``, ``(caller_source, provider, ts)``, or ``(caller_credential, provider, ts)``
+    indexes for fast routing-time evaluation.
     """
-    clauses = ["provider = ?"]
-    params: list = [provider]
+    clauses: list[str] = []
+    params: list = []
+    if provider is not None:
+        clauses.append("provider = ?")
+        params.append(provider)
+    if source is not None:
+        clauses.append("caller_source = ?")
+        params.append(source)
+    if credential is not None:
+        clauses.append("caller_credential = ?")
+        params.append(credential)
     if since is not None:
         clauses.append("ts >= ?")
         params.append(float(since))
     if until is not None:
         clauses.append("ts < ?")
         params.append(float(until))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with _lock, _connect() as conn:
         _ensure_schema(conn)
         row = conn.execute(
@@ -555,7 +577,7 @@ def provider_spend(
             SELECT COUNT(*) AS requests,
                    COALESCE(SUM(cost_usd), 0) AS cost_usd,
                    SUM(CASE WHEN cost_usd IS NULL OR pricing_complete = 0 THEN 1 ELSE 0 END) AS unpriced_requests
-            FROM requests WHERE {" AND ".join(clauses)}
+            FROM requests {where}
             """,
             params,
         ).fetchone()
@@ -564,3 +586,13 @@ def provider_spend(
         "cost_usd": round(float(row["cost_usd"]), 6),
         "unpriced_requests": int(row["unpriced_requests"] or 0),
     }
+
+
+def provider_spend(
+    provider: str,
+    *,
+    since: float | None = None,
+    until: float | None = None,
+) -> dict:
+    """Convenience wrapper for single-provider spend."""
+    return spend(provider=provider, since=since, until=until)

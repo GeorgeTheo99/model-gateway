@@ -1,25 +1,44 @@
-"""Per-provider spend limits with rolling, calendar, interval, and lifetime windows.
+"""Unified cost-limit policies: per-provider, per-source, per-(source, provider), or global.
 
-Configured per provider in ``config.yaml``::
+Configured in ``config.yaml`` under top-level ``cost_limits`` (legacy inline
+``providers.<id>.cost_limits`` blocks are also loaded transparently)::
 
-    providers:
-      google:
-        base_url: https://generativelanguage.googleapis.com/v1beta/openai
-        api_key_file: ~/.config/model-gateway/secrets/google.api-key
-        cost_limits:
-          on_exceeded: fallback           # "fallback" (default) | "block"
-          fallback_provider: openrouter   # optional; defaults to next ranked provider
-          rules:
-            - limit_usd: 10.0
-              window: calendar_month      # reset_day: 1..31 (default 1)
-            - limit_usd: 3.0
-              window: rolling_hours
-              hours: 24
+    cost_limits:
+      - id: google-monthly
+        provider: google
+        on_exceeded: fallback           # "fallback" (default when provider is set) | "block"
+        fallback_provider: openrouter   # optional; defaults to next ranked provider
+        rules:
+          - label: 24h cap
+            window: rolling_hours
+            hours: 24
+            limit_usd: 10.0
+          - label: Monthly budget
+            window: calendar_month      # reset_day: 1..31 (default 1)
+            timezone: America/New_York
+            limit_usd: 80.0
+
+      - id: dessecker-monthly
+        source: dessecker               # consumer name, "admin", "legacy", "anonymous",
+        on_exceeded: block              # "credential:<id>", or "peer:<node_id>"
+        rules:
+          - window: calendar_month
+            limit_usd: 25.0
+
+      - id: pi-google-daily
+        source: pi
+        provider: google
+        on_exceeded: fallback
+        fallback_provider: openrouter
+        rules:
+          - window: rolling_hours
+            hours: 24
+            limit_usd: 5.0
 
 Supported windows:
   - ``rolling_hours``  (``hours`` > 0): sliding window ``[now - hours*3600, now]``
   - ``rolling_days``   (``days`` > 0): sliding window ``[now - days*86400, now]``
-  - ``calendar_day``   (optional ``timezone``): since midnight today in timezone
+  - ``calendar_day``   (optional ``timezone``): since midnight today
   - ``calendar_week``  (optional ``week_start``, ``timezone``): since start of week
   - ``calendar_month`` (optional ``reset_day`` 1..31, ``timezone``): monthly billing cycle
   - ``interval``       (``interval_days`` >= 1, ``anchor_date`` YYYY-MM-DD, optional ``timezone``):
@@ -32,6 +51,7 @@ from __future__ import annotations
 
 import calendar
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
@@ -51,6 +71,10 @@ VALID_WINDOWS = frozenset({
 
 VALID_ACTIONS = frozenset({"fallback", "block"})
 
+_LOCAL_FREE_PROVIDERS = frozenset({"omlx", "media"})
+_POLICY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+_SOURCE_RE = re.compile(r"^(?:credential:|peer:)?[a-z0-9][a-z0-9_-]{0,63}$")
+
 _WEEKDAYS: dict[str, int] = {
     "monday": 0,
     "tuesday": 1,
@@ -61,7 +85,8 @@ _WEEKDAYS: dict[str, int] = {
     "sunday": 6,
 }
 
-_BLOCK_KEYS = frozenset({"enabled", "on_exceeded", "fallback_provider", "rules"})
+_POLICY_KEYS = frozenset({"id", "enabled", "provider", "source", "on_exceeded", "fallback_provider", "rules"})
+_LEGACY_PROVIDER_KEYS = frozenset({"enabled", "on_exceeded", "fallback_provider", "rules"})
 _COMMON_RULE_KEYS = frozenset({"limit_usd", "window", "label", "timezone"})
 _WINDOW_RULE_KEYS: dict[str, frozenset[str]] = {
     "rolling_hours": frozenset({"hours"}),
@@ -72,6 +97,21 @@ _WINDOW_RULE_KEYS: dict[str, frozenset[str]] = {
     "interval": frozenset({"interval_days", "anchor_date"}),
     "lifetime": frozenset({"since"}),
 }
+
+
+@dataclass(frozen=True)
+class CallerScope:
+    """Who sent a request, used to match per-source cost-limit policies."""
+
+    source: str | None = None
+    credential: str | None = None
+
+    def matches(self, policy_source: str | None) -> bool:
+        if policy_source is None:
+            return True
+        if policy_source.startswith("credential:"):
+            return self.credential == policy_source.removeprefix("credential:")
+        return self.source == policy_source
 
 
 @dataclass(frozen=True)
@@ -108,16 +148,21 @@ class RuleEvaluation:
 
 
 @dataclass(frozen=True)
-class ProviderLimitStatus:
-    provider: str
-    configured: bool
+class PolicyEvaluation:
+    policy_id: str
+    provider: str | None = None
+    source: str | None = None
     enabled: bool = True
-    on_exceeded: str = "fallback"
+    on_exceeded: str = "block"
     fallback_provider: str | None = None
     exceeded: bool = False
     blocking_rule: RuleEvaluation | None = None
     rules: tuple[RuleEvaluation, ...] = field(default_factory=tuple)
     error: str | None = None
+
+    @property
+    def specificity(self) -> int:
+        return (2 if self.source else 0) + (1 if self.provider else 0)
 
     def retry_after_seconds(self, now: float | None = None) -> int | None:
         if not self.exceeded or self.blocking_rule is None or self.blocking_rule.resets_at is None:
@@ -126,9 +171,17 @@ class ProviderLimitStatus:
         delta = int(math.ceil(self.blocking_rule.resets_at - current))
         return max(1, delta)
 
+    def scope_label(self) -> str:
+        parts = []
+        if self.source:
+            parts.append(f"source {self.source!r}")
+        if self.provider:
+            parts.append(f"provider {self.provider!r}")
+        return " on ".join(parts) if parts else "global"
+
     def error_message(self) -> str:
         if not self.exceeded or self.blocking_rule is None:
-            return f"Provider {self.provider!r} cost limit exceeded"
+            return f"Cost limit {self.policy_id!r} ({self.scope_label()}) exceeded"
         r = self.blocking_rule
         window_desc = _describe_window(r.rule)
         label = f" ({r.rule['label']})" if r.rule.get("label") else ""
@@ -137,15 +190,16 @@ class ProviderLimitStatus:
             reset_iso = _format_ts(r.resets_at, r.rule.get("timezone"))
             reset_note = f"; resets at {reset_iso}"
         return (
-            f"Provider {self.provider!r} exceeded its cost limit{label}: "
+            f"Cost limit {self.policy_id!r} for {self.scope_label()} exceeded{label}: "
             f"${r.spent_usd:.4f} / ${r.limit_usd:.2f} in {window_desc}{reset_note}"
         )
 
-    def to_dict(self) -> dict | None:
-        if not self.configured:
-            return None
+    def to_dict(self) -> dict:
         out: dict = {
+            "id": self.policy_id,
             "enabled": self.enabled,
+            "provider": self.provider,
+            "source": self.source,
             "on_exceeded": self.on_exceeded,
             "exceeded": self.exceeded,
             "rules": [r.to_dict() for r in self.rules],
@@ -159,14 +213,23 @@ class ProviderLimitStatus:
         return out
 
 
+@dataclass(frozen=True)
+class ProviderDecision:
+    """Combined decision across all policies matching one (provider, caller) pair."""
+
+    exceeded: bool = False
+    action: str | None = None  # "block" | "fallback" | None
+    fallback_provider: str | None = None
+    blocking_policy: PolicyEvaluation | None = None
+    policies: tuple[PolicyEvaluation, ...] = field(default_factory=tuple)
+
+
 def _describe_window(rule: dict) -> str:
     w = rule["window"]
     if w == "rolling_hours":
-        h = rule["hours"]
-        return f"rolling {h:g}h window"
+        return f"rolling {rule['hours']:g}h window"
     if w == "rolling_days":
-        d = rule["days"]
-        return f"rolling {d:g}d window"
+        return f"rolling {rule['days']:g}d window"
     if w == "calendar_day":
         return "calendar day"
     if w == "calendar_week":
@@ -239,6 +302,23 @@ def _positive_int(value: object, field_name: str, *, max_value: int | None = Non
     return value
 
 
+def validate_policy_id(policy_id: object) -> str:
+    if not isinstance(policy_id, str) or not _POLICY_ID_RE.fullmatch(policy_id.strip().lower()):
+        raise ValueError("policy id must be 1-64 lowercase letters, digits, '.', '_', ':' or '-'")
+    return policy_id.strip().lower()
+
+
+def validate_source(source: object) -> str | None:
+    if source is None:
+        return None
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("source must be a non-empty string (consumer id, 'admin', 'legacy', 'credential:<id>', or 'peer:<node>')")
+    normalized = source.strip().lower()
+    if not _SOURCE_RE.fullmatch(normalized):
+        raise ValueError(f"invalid source {source!r}")
+    return normalized
+
+
 def validate_rule(raw: object) -> dict:
     """Validate and normalize one cost-limit rule dict."""
     if not isinstance(raw, dict):
@@ -291,50 +371,87 @@ def validate_rule(raw: object) -> dict:
     return normalized
 
 
-def validate_provider_cost_limits(provider_id: str, raw: object) -> dict | None:
-    """Validate and normalize a provider's ``cost_limits`` block.
-
-    Returns ``None`` when ``raw`` is ``None`` or empty (clears limits).
-    Raises ``ValueError`` on invalid config.
-    """
-    if raw is None or raw == {}:
-        return None
+def validate_policy(raw: object, *, policy_id: str | None = None) -> dict:
+    """Validate and normalize one unified cost-limit policy."""
     if not isinstance(raw, dict):
-        raise ValueError("cost_limits must be a mapping")
-    unknown = set(raw) - _BLOCK_KEYS
+        raise ValueError("cost-limit policy must be a mapping")
+    unknown = set(raw) - _POLICY_KEYS
     if unknown:
-        raise ValueError(f"cost_limits has unknown field(s): {', '.join(sorted(unknown))}")
+        raise ValueError(f"cost-limit policy has unknown field(s): {', '.join(sorted(unknown))}")
+
+    pid = validate_policy_id(policy_id if policy_id is not None else raw.get("id"))
+    if policy_id is not None and raw.get("id") is not None and validate_policy_id(raw.get("id")) != pid:
+        raise ValueError("body id must match path policy_id")
 
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
-        raise ValueError("cost_limits.enabled must be a boolean")
+        raise ValueError("enabled must be a boolean")
 
-    on_exceeded = raw.get("on_exceeded", "fallback")
+    provider: str | None = None
+    if raw.get("provider") is not None:
+        if not isinstance(raw["provider"], str) or not raw["provider"].strip():
+            raise ValueError("provider must be a non-empty provider id")
+        provider = catalog.canonical_provider(raw["provider"])
+
+    source = validate_source(raw.get("source"))
+
+    default_action = "fallback" if provider is not None else "block"
+    on_exceeded = raw.get("on_exceeded", default_action)
     if not isinstance(on_exceeded, str) or on_exceeded not in VALID_ACTIONS:
-        raise ValueError(f"cost_limits.on_exceeded must be one of: {', '.join(sorted(VALID_ACTIONS))}")
+        raise ValueError(f"on_exceeded must be one of: {', '.join(sorted(VALID_ACTIONS))}")
+    if on_exceeded == "fallback" and provider is None:
+        raise ValueError("on_exceeded='fallback' requires a provider scope (omit provider only with on_exceeded='block')")
 
     fallback_provider: str | None = None
     if raw.get("fallback_provider") is not None:
+        if provider is None:
+            raise ValueError("fallback_provider requires a provider scope")
         fp = raw["fallback_provider"]
         if not isinstance(fp, str) or not fp.strip():
-            raise ValueError("cost_limits.fallback_provider must be a non-empty provider id")
+            raise ValueError("fallback_provider must be a non-empty provider id")
         canonical_fp = catalog.canonical_provider(fp)
-        if canonical_fp == catalog.canonical_provider(provider_id):
-            raise ValueError("cost_limits.fallback_provider cannot be the same provider")
+        if canonical_fp == provider:
+            raise ValueError("fallback_provider cannot be the same provider")
         fallback_provider = canonical_fp
 
     raw_rules = raw.get("rules")
     if not isinstance(raw_rules, list) or not raw_rules:
-        raise ValueError("cost_limits.rules must be a non-empty list of rules")
+        raise ValueError("rules must be a non-empty list of rules")
     rules = [validate_rule(item) for item in raw_rules]
 
     out: dict = {
+        "id": pid,
         "enabled": enabled,
         "on_exceeded": on_exceeded,
         "rules": rules,
     }
+    if provider is not None:
+        out["provider"] = provider
+    if source is not None:
+        out["source"] = source
     if fallback_provider is not None:
         out["fallback_provider"] = fallback_provider
+    return out
+
+
+def validate_provider_cost_limits(provider_id: str, raw: object) -> dict | None:
+    """Validate a legacy inline ``providers.<id>.cost_limits`` block."""
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("cost_limits must be a mapping")
+    unknown = set(raw) - _LEGACY_PROVIDER_KEYS
+    if unknown:
+        raise ValueError(f"cost_limits has unknown field(s): {', '.join(sorted(unknown))}")
+    canonical = catalog.canonical_provider(provider_id)
+    normalized = validate_policy({**raw, "provider": canonical}, policy_id=f"provider:{canonical}")
+    out = {
+        "enabled": normalized["enabled"],
+        "on_exceeded": normalized["on_exceeded"],
+        "rules": normalized["rules"],
+    }
+    if "fallback_provider" in normalized:
+        out["fallback_provider"] = normalized["fallback_provider"]
     return out
 
 
@@ -408,53 +525,64 @@ def window_bounds(rule: dict, *, now: float | None = None) -> tuple[float | None
     raise ValueError(f"unsupported window {window!r}")
 
 
-def _raw_provider_cost_limits(config: dict, provider: str) -> object:
-    canonical = catalog.canonical_provider(provider)
+def _raw_policies(config: dict) -> list[tuple[str | None, object]]:
+    """Collect top-level ``cost_limits:`` entries plus any legacy inline ``providers.<id>.cost_limits``."""
+    found: list[tuple[str | None, object]] = []
+    top = config.get("cost_limits")
+    if isinstance(top, list):
+        for item in top:
+            found.append((None, item))
+    elif isinstance(top, dict):
+        for pid, item in top.items():
+            found.append((str(pid), item))
+
     providers_cfg = config.get("providers") or {}
-    if not isinstance(providers_cfg, dict):
-        return None
-    for key, block in providers_cfg.items():
-        if catalog.canonical_provider(key) == canonical and isinstance(block, dict):
-            return block.get("cost_limits")
-    return None
+    if isinstance(providers_cfg, dict):
+        for key, block in providers_cfg.items():
+            if not isinstance(block, dict):
+                continue
+            inline = block.get("cost_limits")
+            if inline is None or inline == {}:
+                continue
+            canonical = catalog.canonical_provider(key)
+            if isinstance(inline, dict):
+                found.append((f"provider:{canonical}", {**inline, "provider": canonical}))
+            else:
+                found.append((f"provider:{canonical}", inline))
+    return found
 
 
-def evaluate_provider(
-    provider: str,
-    config: dict,
-    *,
-    now: float | None = None,
-) -> ProviderLimitStatus:
-    """Evaluate all configured cost limits for ``provider`` against ``ledger.db``."""
-    canonical = catalog.canonical_provider(provider)
-    raw = _raw_provider_cost_limits(config, canonical)
-    if raw is None or raw == {}:
-        return ProviderLimitStatus(provider=canonical, configured=False)
-
+def evaluate_policy(raw: object, *, policy_id: str | None = None, now: float | None = None) -> PolicyEvaluation:
+    """Validate and evaluate a single policy against ``ledger.db``."""
     try:
-        normalized = validate_provider_cost_limits(canonical, raw)
+        normalized = validate_policy(raw, policy_id=policy_id)
     except ValueError as exc:
-        # Fail safe? Keep visible in status without crashing unrelated routes.
-        return ProviderLimitStatus(
-            provider=canonical,
-            configured=True,
-            enabled=False,
-            error=str(exc),
-        )
-    if normalized is None:
-        return ProviderLimitStatus(provider=canonical, configured=False)
+        fallback_id = str(policy_id or (raw.get("id") if isinstance(raw, dict) else None) or "invalid")
+        return PolicyEvaluation(policy_id=fallback_id, enabled=False, error=str(exc))
 
-    enabled = bool(normalized.get("enabled", True))
-    on_exceeded = str(normalized.get("on_exceeded", "fallback"))
-    fallback_provider = normalized.get("fallback_provider")
+    enabled = bool(normalized["enabled"])
+    provider = normalized.get("provider")
+    source = normalized.get("source")
+    source_filter = None
+    cred_filter = None
+    if source is not None:
+        if source.startswith("credential:"):
+            cred_filter = source.removeprefix("credential:")
+        else:
+            source_filter = source
+
     current = time.time() if now is None else float(now)
-
     evaluations: list[RuleEvaluation] = []
     blocking: RuleEvaluation | None = None
     for rule in normalized["rules"]:
         start_ts, resets_at = window_bounds(rule, now=current)
-        spend = ledger.provider_spend(canonical, since=start_ts)
-        spent = float(spend["cost_usd"])
+        spend_row = ledger.spend(
+            provider=provider,
+            source=source_filter,
+            credential=cred_filter,
+            since=start_ts,
+        )
+        spent = float(spend_row["cost_usd"])
         limit = float(rule["limit_usd"])
         remaining = max(0.0, limit - spent)
         exceeded = enabled and (spent >= limit)
@@ -465,29 +593,152 @@ def evaluate_provider(
             spent_usd=spent,
             limit_usd=limit,
             remaining_usd=remaining,
-            requests=int(spend["requests"]),
-            unpriced_requests=int(spend["unpriced_requests"]),
+            requests=int(spend_row["requests"]),
+            unpriced_requests=int(spend_row["unpriced_requests"]),
             exceeded=exceeded,
         )
         evaluations.append(ev)
         if exceeded and blocking is None:
             blocking = ev
 
-    return ProviderLimitStatus(
-        provider=canonical,
-        configured=True,
+    return PolicyEvaluation(
+        policy_id=normalized["id"],
+        provider=provider,
+        source=source,
         enabled=enabled,
-        on_exceeded=on_exceeded,
-        fallback_provider=fallback_provider,
+        on_exceeded=normalized["on_exceeded"],
+        fallback_provider=normalized.get("fallback_provider"),
         exceeded=blocking is not None,
         blocking_rule=blocking,
         rules=tuple(evaluations),
     )
 
 
-def should_fallback(provider: str, config: dict, *, now: float | None = None) -> tuple[bool, str | None]:
-    """Return ``(should_step_over, explicit_fallback_provider)`` for ``provider``."""
-    status = evaluate_provider(provider, config, now=now)
-    if not status.exceeded or status.on_exceeded != "fallback":
-        return False, None
-    return True, status.fallback_provider
+def evaluate_all(
+    config: dict,
+    *,
+    provider: str | None = None,
+    source: str | None = None,
+    now: float | None = None,
+) -> list[PolicyEvaluation]:
+    """Evaluate all configured cost-limit policies, optionally filtered by provider/source."""
+    raw_items = _raw_policies(config)
+    if not raw_items:
+        return []
+    canon_provider = catalog.canonical_provider(provider) if provider is not None else None
+    norm_source = source.strip().lower() if isinstance(source, str) and source.strip() else None
+    results: list[PolicyEvaluation] = []
+    for pid, raw in raw_items:
+        ev = evaluate_policy(raw, policy_id=pid, now=now)
+        if canon_provider is not None and ev.provider != canon_provider:
+            continue
+        if norm_source is not None and ev.source != norm_source:
+            continue
+        results.append(ev)
+    return results
+
+
+def evaluate_for_routing(
+    provider: str,
+    config: dict,
+    *,
+    caller: CallerScope | None = None,
+    now: float | None = None,
+) -> ProviderDecision:
+    """Evaluate all provider-scoped policies matching ``(provider, caller)`` for route selection.
+
+    More specific policies (``(source, provider)`` before ``(all-sources, provider)``) supply
+    their ``fallback_provider`` first; any exceeded ``block`` policy overrides ``fallback``.
+    """
+    raw_items = _raw_policies(config)
+    if not raw_items:
+        return ProviderDecision()
+    canonical = catalog.canonical_provider(provider)
+    scope = caller or CallerScope()
+
+    matched: list[PolicyEvaluation] = []
+    for pid, raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        raw_prov = raw.get("provider")
+        if raw_prov is None or catalog.canonical_provider(str(raw_prov)) != canonical:
+            continue
+        raw_src = raw.get("source")
+        if raw_src is not None and not scope.matches(str(raw_src).strip().lower()):
+            continue
+        ev = evaluate_policy(raw, policy_id=pid, now=now)
+        if ev.error is None:
+            matched.append(ev)
+
+    exceeded = [ev for ev in matched if ev.exceeded]
+    if not exceeded:
+        return ProviderDecision(exceeded=False, policies=tuple(matched))
+
+    # Most specific first (source+provider before provider-only); block wins over fallback.
+    exceeded.sort(key=lambda ev: ev.specificity, reverse=True)
+    blockers = [ev for ev in exceeded if ev.on_exceeded == "block"]
+    if blockers:
+        return ProviderDecision(
+            exceeded=True,
+            action="block",
+            blocking_policy=blockers[0],
+            policies=tuple(matched),
+        )
+    fallback_target = next((ev.fallback_provider for ev in exceeded if ev.fallback_provider), None)
+    return ProviderDecision(
+        exceeded=True,
+        action="fallback",
+        fallback_provider=fallback_target,
+        blocking_policy=exceeded[0],
+        policies=tuple(matched),
+    )
+
+
+def evaluate_for_execution(
+    provider: str,
+    config: dict,
+    *,
+    caller: CallerScope | None = None,
+    now: float | None = None,
+) -> PolicyEvaluation | None:
+    """Return the blocking PolicyEvaluation for a request targeting ``provider`` from ``caller``, or None.
+
+    Checks provider-scoped policies (matching ``provider`` + ``caller``) AND provider-less policies
+    (source-only and global caps, which apply to cloud/metered providers and never block free local
+    ``omlx``/``media`` routes).
+    """
+    raw_items = _raw_policies(config)
+    if not raw_items:
+        return None
+    canonical = catalog.canonical_provider(provider)
+    scope = caller or CallerScope()
+    is_local_free = canonical in _LOCAL_FREE_PROVIDERS
+
+    exceeded: list[PolicyEvaluation] = []
+    for pid, raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        raw_prov = raw.get("provider")
+        if raw_prov is not None:
+            if catalog.canonical_provider(str(raw_prov)) != canonical:
+                continue
+        elif is_local_free:
+            continue
+        raw_src = raw.get("source")
+        if raw_src is not None and not scope.matches(str(raw_src).strip().lower()):
+            continue
+        ev = evaluate_policy(raw, policy_id=pid, now=now)
+        if ev.exceeded:
+            exceeded.append(ev)
+
+    if not exceeded:
+        return None
+    # Prefer most specific exceeded policy (and block over fallback) for the error message.
+    exceeded.sort(key=lambda ev: (ev.on_exceeded == "block", ev.specificity), reverse=True)
+    return exceeded[0]
+
+
+def provider_summary(provider: str, config: dict, *, now: float | None = None) -> list[dict] | None:
+    """Evaluated policies scoped to ``provider`` for ``GET /admin/api/providers``, or None when none exist."""
+    policies = evaluate_all(config, provider=provider, now=now)
+    return [p.to_dict() for p in policies] if policies else None
