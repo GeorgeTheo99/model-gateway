@@ -1436,7 +1436,7 @@ def upsert_model(name: str, **fields) -> dict:
         entry.pop("thinking_levels", None)
     for f in ("alias", "context", "max_output_tokens", "thinking",
               "thinking_levels", "thinking_format", "quirks", "system_instruction", "desc",
-              "display_name", "zdr", "family", "base_model", "spot_of"):
+              "display_name", "zdr", "family", "base_model", "spot_of", "modality"):
         if f in fields and fields[f] is not None:
             entry[f] = fields[f]
     _apply_pricing_update(entry, fields, provider)

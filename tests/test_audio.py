@@ -745,3 +745,27 @@ def test_a_soft_cost_limit_does_not_refuse_audio(omlx):
     _record_spend("omlx", 2.0)
     assert _speak().status_code == 200
     assert _transcribe().status_code == 200
+
+
+def test_upsert_model_persists_audio_modality(tmp_path, monkeypatch):
+    from src import config_io
+
+    info_path = tmp_path / "model-info.json"
+    info_path.write_text('{"llm": []}')
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("providers: {}\n")
+    monkeypatch.setattr(config_io, "MODEL_INFO_PATH", info_path)
+    monkeypatch.setattr(config_io, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(config_io, "MODEL_INFO_SOURCE_PATH", None)
+
+    res = config_io.upsert_model(
+        "parakeet-local", provider="omlx", omlx_id="parakeet-local", modality="stt", pricing_status="unmetered"
+    )
+    assert res["entry"]["modality"] == "stt"
+    saved = json.loads(info_path.read_text())
+    assert saved["llm"][0]["modality"] == "stt"
+
+    with pytest.raises(ValueError, match="modality"):
+        config_io.upsert_model(
+            "bad-mod", provider="omlx", omlx_id="bad-mod", modality="bogus", pricing_status="unmetered"
+        )
