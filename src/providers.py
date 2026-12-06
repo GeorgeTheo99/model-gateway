@@ -102,7 +102,7 @@ class ProviderInfo:
     system_instruction: str = ""
     vision: bool = False  # authoritative: True if the model can natively handle image inputs
     pricing: dict = None  # $/Mtok: input, output, cache_read?, cache_write?, cache_write_1h?, reasoning?
-    modality: str = "chat"  # "chat", "image" or "video" (docs/adr/0004-local-image-and-video-generation.md)
+    modality: str = "chat"  # one of catalog.MODALITIES (docs/adr/0004-local-image-and-video-generation.md)
 
 
 _config: dict | None = None
@@ -738,6 +738,19 @@ def provider_consumers(provider: str) -> frozenset[str] | None:
     if isinstance(raw, str):
         raw = [part.strip() for part in raw.split(",")]
     return frozenset(str(item) for item in raw if item) if isinstance(raw, list) else frozenset()
+
+
+def consumer_permitted(identity, provider: str) -> bool:
+    """Whether the authenticated ``identity`` (src.auth.AuthIdentity, or None) may use ``provider``
+    under its ``consumers`` grant: any caller when unset, else an admin key (the owner) or a
+    consumer credential the grant names."""
+    allowed = provider_consumers(provider)
+    if allowed is None:
+        return True
+    if identity is not None and identity.kind == "admin":
+        return True
+    principal = getattr(identity, "principal", None)
+    return principal is not None and principal.consumer in allowed
 
 
 def _uses_chatgpt_auth(provider: str) -> bool:

@@ -68,6 +68,9 @@ translation between them.
   behind OpenAI-compatible `/v1/images/generations` and `/v1/videos`, with
   optional owner-supplied LoRA profiles kept on that Mac (`model-gateway media custom`)
   ([ADR 0004](docs/adr/0004-local-image-and-video-generation.md)).
+- **Speech** — OpenAI-compatible `/v1/audio/transcriptions` and `/v1/audio/speech`
+  for `stt` and `tts` catalog models (local oMLX audio or cloud), directly or
+  through audio profiles ([docs](docs/deployment.md#speech-to-text-and-text-to-speech)).
 - **ChatGPT plan** — Sign in with ChatGPT serves GPT models on the owner's
   plan allowance, limited to the owner's consumers ([docs](docs/chatgpt-plan.md)).
 - **Consumer profiles** — authenticated, namespace-scoped, immutable routing

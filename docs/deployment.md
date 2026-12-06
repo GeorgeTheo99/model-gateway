@@ -72,9 +72,9 @@ Installer component package that products (Home Server) embed and that also
 installs on its own:
 
 ```bash
-packaging/component/scripts/build-component-pkg.sh --version 0.22.0 --out-dir dist/component [--ref REF] [--product]
-packaging/component/scripts/build-component-pkg.sh --version 0.22.0 --out-dir dist/component --dry-run
-packaging/component/scripts/verify-component-pkg.sh dist/component/ModelGateway-component-0.22.0.pkg
+packaging/component/scripts/build-component-pkg.sh --version 0.23.0 --out-dir dist/component [--ref REF] [--product]
+packaging/component/scripts/build-component-pkg.sh --version 0.23.0 --out-dir dist/component --dry-run
+packaging/component/scripts/verify-component-pkg.sh dist/component/ModelGateway-component-0.23.0.pkg
 ```
 
 - The build needs a clean tree; `--version` must equal `src/version.py` at
@@ -353,7 +353,7 @@ model-gateway local-ai remove [MODEL]           # one model, or (none, or the la
 `~/Library/LaunchAgents`, so it does not rerun at login). The job downloads the
 pinned payload in `local-models/` over HTTPS only (resumable, capped at
 150 Mbit/s, SHA-256 verified per file) into `local-ai/models/staging/`, outside
-oMLX's model directory, then, for the first model, builds oMLX 0.8.4 from the locked
+oMLX's model directory, then, for the first model, builds oMLX 0.8.5 (with its `audio` extra) from the locked
 `local-runtime/` project with uv, installs the `com.local.omlx` LaunchAgent
 (loopback, port `MODEL_GATEWAY_LOCAL_AI_PORT`, default 9110), adds the `omlx`
 provider (key file `local-ai/inference/api.key`, mode 0600, marked
@@ -537,6 +537,45 @@ with `modality` (`chat`, `image` or `video`). Chat endpoints refuse them with
 also be added to an owner catalog by hand (`"modality": "image"`,
 `"provider": "media"`, `"pricing_status": "unmetered"`) for a media-gen the
 gateway does not manage.
+
+### Speech to text and text to speech
+
+Catalog rows with `"modality": "stt"` or `"modality": "tts"` (on oMLX, whose
+runtime this gateway builds with oMLX's `audio` extra, or on a cloud provider)
+answer OpenAI's audio endpoints (capability `audio.v1`):
+
+- `POST /v1/audio/transcriptions`: a multipart upload with one `file` (at most
+  25 MiB for the whole body, whether or not it declares a `Content-Length`) and
+  the usual text fields, which are forwarded as sent.
+- `POST /v1/audio/speech`: a JSON body of at most 1 MB. The audio bytes come
+  back with the provider's `Content-Type`; with `"stream": true` they are
+  relayed as the provider produces them. A provider error is relayed whole,
+  never as a started stream.
+
+`model` names an audio model directly (model allowlists and
+`allow_direct_models` apply) or an `stt`/`tts` profile
+([consumer profiles](consumer-profiles.md#audio-profiles)), so a profile-only
+credential can use audio. Like media models, audio models are left out of
+`/v1/models`, `/v1/models/canonical`, federation and the Pi alias export unless
+`?include=modality` asks for them; chat endpoints refuse them with 400 and name
+the audio endpoint. A provider's `consumers` grant applies as it does to chat
+(an excluded credential gets 404, directly or through a profile). Each request
+goes to the provider once, is refused through federation, and is recorded in the
+ledger without its body.
+
+With `"stream": true` (`true`, `1` or `yes`) in the multipart fields, a
+transcription is relayed as the provider produces it, like streamed speech.
+
+Blocking cost-limit policies are enforced on both audio endpoints: a request is
+refused with 429 `cost_limit_exceeded` when a policy matching its provider and
+caller is exceeded. Audio rows themselves are recorded with `cost_usd = NULL`
+(unmetered) until per-minute and per-character pricing exists, so only the
+spending the ledger meters elsewhere can exceed a policy.
+
+A local AI runtime installed before this release (oMLX 0.8.4, without the
+`audio` extra) gains the extra, and the audio models' dependencies, on the next
+`model-gateway local-ai add` or reinstall, which rebuilds it from the locked
+`local-runtime/` project.
 
 ### Custom LoRA profiles
 

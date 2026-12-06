@@ -1558,7 +1558,8 @@ def test_shipped_payload_manifest_and_locked_runtime_match_the_code():
     assert (payload["model_id"], payload["license"]) == (QWEN_ID, "apache-2.0")
     assert (lr.MODELS_DIR / "LICENSE-Qwen-Apache-2.0.txt").is_file() and (lr.MODELS_DIR / "NOTICE.md").is_file()
     project = tomllib.loads((lr.RUNTIME_PROJECT / "pyproject.toml").read_text())
-    assert project["project"]["dependencies"] == [f"omlx=={lr.OMLX_VERSION}"]
+    assert project["project"]["dependencies"] == [f"omlx[audio]=={lr.OMLX_VERSION}", "en-core-web-sm==3.8.0"]
+    assert f"/v{lr.OMLX_VERSION}/omlx-{lr.OMLX_VERSION}-" in project["tool"]["uv"]["sources"]["omlx"]["url"]
     lock = (lr.RUNTIME_PROJECT / "uv.lock").read_text()
     assert f'name = "omlx"\nversion = "{lr.OMLX_VERSION}"' in lock
     assert 'name = "model-gateway-local-runtime"' in lock

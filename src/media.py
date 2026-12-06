@@ -135,6 +135,10 @@ def _authorize_model(identity: AuthIdentity, model: object, modality: str) -> pr
     if profiles.is_selector(model):
         raise _Refused(_error(400, "Profiles route chat models; name an image or video model directly"))
     info = providers.resolve(model)
+    if info is not None and not providers.consumer_permitted(identity, info.provider):
+        # Refused as chat refuses it (src/server.py _resolve_for): as if there were no route.
+        log.warning("Provider %r refused for this caller (model %r)", info.provider, model)
+        info = None
     if info is None:
         reason = providers.model_availability(model).get("reason") or "unavailable"
         if reason == "model_not_found":

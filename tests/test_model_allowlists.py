@@ -129,6 +129,7 @@ def test_a_listed_alias_permits_its_entry(monkeypatch, dispatched):
     ("/v1/messages", "error"),
     ("/v1/images/generations", "error"),
     ("/v1/videos", "error"),
+    ("/v1/audio/speech", "error"),
 ])
 @pytest.mark.parametrize("model", ["blocked-b", "no-such-model", "glm-x-fw", "peer/remote", 42])
 def test_other_models_are_denied_identically_on_every_endpoint(monkeypatch, path, envelope, model):
@@ -141,12 +142,16 @@ def test_other_models_are_denied_identically_on_every_endpoint(monkeypatch, path
     assert error["message"] == "Consumer principal is not authorized to invoke this model"
 
 
+@pytest.mark.parametrize("path, file_field", [
+    ("/v1/images/edits", "image"),
+    ("/v1/audio/transcriptions", "file"),
+])
 @pytest.mark.parametrize("model", ["blocked-b", "no-such-model", "glm-x-fw", "peer/remote", "42"])
-def test_other_models_are_denied_identically_on_image_edits(monkeypatch, model):
+def test_other_models_are_denied_identically_on_uploads(monkeypatch, path, file_field, model):
     _configure(monkeypatch)
-    response = client.post("/v1/images/edits", headers={"Authorization": f"Bearer {TOKEN}"},
+    response = client.post(path, headers={"Authorization": f"Bearer {TOKEN}"},
                            data={"model": model, "prompt": "hi"},
-                           files={"image": ("ref.png", b"\x89PNG fake", "image/png")})
+                           files={file_field: ("ref.bin", b"\x89PNG fake", "application/octet-stream")})
     assert response.status_code == 403
     error = response.json()["error"]
     assert error["code"] == "direct_model_access_denied"
@@ -160,6 +165,7 @@ def test_every_model_taking_endpoint_is_covered():
     # The local federation paths admit only authenticated peer forwards, never consumer credentials.
     assert writes == {"/v1/chat/completions", "/v1/responses", "/v1/messages",
                       "/v1/images/generations", "/v1/images/edits", "/v1/videos",
+                      "/v1/audio/transcriptions", "/v1/audio/speech",
                       "/v1/profiles/{namespace}/snapshot", "/v1/catalog/packs/{namespace}",
                       "/v1/federation/local/chat/completions", "/v1/federation/local/responses",
                       "/v1/federation/local/messages"}

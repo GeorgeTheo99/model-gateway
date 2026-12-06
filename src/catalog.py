@@ -53,9 +53,10 @@ _PRICING_RATE_FIELDS = {
 
 # Canonical gateway thinking levels. ``off`` is a real explicit control while
 # Auto is represented by omitting a reasoning control from the request.
-# What a model produces (docs/adr/0004-local-image-and-video-generation.md). Absent is chat;
-# only chat models appear in default discovery or answer the chat endpoints.
-MODALITIES = ("chat", "image", "video")
+# What a model does (docs/adr/0004-local-image-and-video-generation.md): chat, image or video
+# generation, speech to text (stt) or text to speech (tts). Absent is chat; only chat models
+# appear in default discovery or answer the chat endpoints.
+MODALITIES = ("chat", "image", "video", "stt", "tts")
 # Providers that run on this Mac, whose models may be unmetered.
 LOCAL_PROVIDERS = frozenset({"omlx", "media"})
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -124,7 +125,7 @@ def normalize_thinking_capabilities(entry: dict) -> dict:
 
 
 def modality(entry: dict) -> str:
-    """``chat``, ``image`` or ``video``; validated at load by :func:`validate_client_metadata`."""
+    """One of :data:`MODALITIES`; validated at load by :func:`validate_client_metadata`."""
     return entry.get("modality") or "chat"
 
 

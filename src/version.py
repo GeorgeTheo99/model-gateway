@@ -4,11 +4,12 @@ Consumers compare these against their own minimum before using the gateway;
 ``/health`` stays version-free because older installers match it exactly.
 """
 
-VERSION = "0.22.0"
+VERSION = "0.23.0"
 
 # Contracts a consumer may require. Add a name when a feature ships; never
 # remove or change the meaning of one.
 CAPABILITIES = (
+    "audio.v1",
     "consumer_credentials.v1",
     "create_only_model_registration",
     "catalog_packs.v1",

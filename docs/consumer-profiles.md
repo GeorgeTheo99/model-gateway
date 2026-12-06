@@ -79,14 +79,14 @@ Registration replaces one consumer namespace atomically.
 - Root: `schema_version`, `namespace`, `source_revision`, `profiles`.
 - Profile: `id`, `locality`, `credential_policy`, `protocols`, `routes`.
 - Optional profile fields: `description`, `defaults`, `prefer_spot` (see [Spot tiers](#spot-tiers)).
-- `routes.text` is required. `routes.vision` is optional and must name a native vision model (`vision: true`). Without it, image requests go to the text route; a text-only text route receives a note in place of each image ([deployment](deployment.md#image-input)).
+- `routes.text` is required. `routes.vision` is optional and must name a native vision model (`vision: true`). Without it, image requests go to the text route; a text-only text route receives a note in place of each image ([deployment](deployment.md#image-input)). An [audio profile](#audio-profiles) has one `stt` or `tts` route instead.
 
 ### Allowed values
 
 - `schema_version`: `1`.
 - `locality`: `local_only` (this Mac's loopback oMLX), `trusted_local` (this Mac, or a local model on a federation peer the owner marked `trusted_local`; see [federation.md](federation.md#trusted-local-peers-catalog-schema-2)), `cloud_explicit`.
 - `credential_policy`: `gateway_local`, `gateway_managed`, `consumer_byok`.
-- `protocols`: one or more of `openai_chat`, `openai_responses`, `anthropic_messages`.
+- `protocols`: one or more of `openai_chat`, `openai_responses`, `anthropic_messages`; or, for an [audio profile](#audio-profiles), exactly one of `openai_audio_transcriptions`, `openai_audio_speech`.
 
 Valid combinations are:
 
@@ -117,6 +117,20 @@ A `cloud_explicit` profile may set `"prefer_spot": true` (capability `profile_pr
 - The ledger names and prices the route that served the request; a fallback response carries `X-Model-Gateway-Spot-Fallback: <spot> -> <route>`.
 - Snapshots stay unchanged: they show the route, never the spot binding or `prefer_spot`.
 - Other profiles, and requests that name a model directly, never use the fallback. A request that names the spot route gets spot alone.
+
+### Audio profiles
+
+With capability `audio.v1`, a profile can route speech instead of chat:
+
+```json
+{"id": "ha/listen", "locality": "local_only", "credential_policy": "gateway_local",
+ "protocols": ["openai_audio_transcriptions"], "routes": {"stt": "whisper-large-v3-turbo"}}
+```
+
+- `openai_audio_transcriptions` takes exactly `routes.stt`, a catalog model with `modality: stt`, and serves `POST /v1/audio/transcriptions`; `openai_audio_speech` takes exactly `routes.tts`, a model with `modality: tts`, and serves `POST /v1/audio/speech`.
+- An audio profile has no other protocols or routes, no `defaults` and no `prefer_spot`; a chat profile has no audio routes. A route whose model has another modality is rejected with `422`.
+- Locality, credential policy, route binding, namespace and `profiles:invoke` checks are those of chat profiles. A `trusted_local` audio route must be on this Mac: peers export chat models only.
+- Invoking a profile through the other audio endpoint or a chat endpoint, or a chat profile through an audio endpoint, returns `403 profile_protocol_denied`.
 
 ### Defaults
 

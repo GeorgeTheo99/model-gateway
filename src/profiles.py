@@ -33,7 +33,11 @@ log = logging.getLogger("model-gateway")
 
 _ID_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 _NAME_RE = re.compile(r"^[a-z0-9-]{1,64}$")
-_PROTOCOLS = {"openai_chat", "openai_responses", "anthropic_messages"}
+_CHAT_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "anthropic_messages"})
+# An audio profile enables exactly one audio protocol, and routes it through the one route of
+# the same name as the modality of the model it targets.
+AUDIO_PROTOCOLS = {"openai_audio_transcriptions": "stt", "openai_audio_speech": "tts"}
+_PROTOCOLS = _CHAT_PROTOCOLS | set(AUDIO_PROTOCOLS)
 # trusted_local: this Mac's oMLX, or a peer the owner marked trusted_local
 # (docs/adr/0003-scoped-access-and-lightweight-local-models.md section 4).
 _LOCALITIES = {"local_only", "trusted_local", "cloud_explicit"}
@@ -41,7 +45,8 @@ _LOCAL_LOCALITIES = frozenset({"local_only", "trusted_local"})
 _CREDENTIAL_POLICIES = {"gateway_local", "gateway_managed", "consumer_byok"}
 _ROOT_FIELDS = {"schema_version", "namespace", "source_revision", "default_profile", "profiles"}
 _PROFILE_FIELDS = {"id", "description", "locality", "credential_policy", "protocols", "routes", "defaults", "prefer_spot"}
-_ROUTE_FIELDS = {"text", "vision"}
+_CHAT_ROUTE_FIELDS = frozenset({"text", "vision"})
+_ROUTE_FIELDS = _CHAT_ROUTE_FIELDS | set(AUDIO_PROTOCOLS.values())
 _DEFAULT_FIELDS = {"temperature", "max_output_tokens", "reasoning_effort"}
 _CACHE_LATEST = "private, max-age=60, stale-if-error=86400"
 _CACHE_IMMUTABLE = "private, max-age=31536000, immutable"
@@ -210,13 +215,35 @@ def _bounded_text(value: object, where: str, *, maximum: int, required: bool = T
     return text
 
 
-def _inventory_by_name() -> dict[str, dict]:
+def _inventory_by_name(modality: str | None = "chat") -> dict[str, dict]:
+    """Catalog models of ``modality`` (every model for None) by name. Chat profiles route chat
+    models, audio profiles their own modality's; image and video models are never route
+    targets (ADR 0004)."""
     return {
         str(row.get("name")): row
         for row in providers.effective_model_inventory()
-        # Profiles route chat; image and video models are never route targets (ADR 0004).
-        if isinstance(row.get("name"), str) and row.get("name") and catalog.modality(row) == "chat"
+        if isinstance(row.get("name"), str) and row.get("name")
+        and (modality is None or catalog.modality(row) == modality)
     }
+
+
+def profile_modality(profile: dict) -> str:
+    """``chat``, or the modality of a (validated) audio profile's one protocol."""
+    return next((AUDIO_PROTOCOLS[p] for p in profile["protocols"] if p in AUDIO_PROTOCOLS), "chat")
+
+
+def _check_route_modality(model: str, modality: str, inventory: dict[str, dict]) -> None:
+    """Refuse a route target of another modality by name; a chat route may still be a peer's."""
+    if model in inventory:
+        return
+    row = _inventory_by_name(None).get(model)
+    if row is not None:
+        actual = catalog.modality(row)
+        raise ProfileError(422, "invalid_profile_route",
+                           f"Route target '{model}' is a {actual} model, not a {modality} model")
+    if modality != "chat":
+        raise ProfileError(422, "invalid_profile_route",
+                           f"Route target '{model}' is not a canonical gateway {modality} model")
 
 
 def _effective_endpoint_binding(
@@ -518,7 +545,19 @@ def validate_manifest(raw: object, *, accept=None) -> tuple[dict, dict[str, str]
         if not isinstance(routes, dict):
             raise ProfileError(422, "invalid_profile_manifest", f"profiles[{index}].routes must be an object")
         _reject_unknown(routes, _ROUTE_FIELDS, f"profiles[{index}].routes")
-        if "text" not in routes or any(not isinstance(v, str) or not v for v in routes.values()):
+        if any(not isinstance(v, str) or not v for v in routes.values()):
+            raise ProfileError(422, "invalid_profile_manifest", f"profiles[{index}].routes is invalid")
+        audio_protocols = [p for p in protocols if p in AUDIO_PROTOCOLS]
+        if audio_protocols:
+            # One audio protocol, served by its one route: never mixed with chat or other audio.
+            if len(protocols) != 1:
+                raise ProfileError(422, "invalid_profile_manifest",
+                                   f"profiles[{index}].protocols cannot mix an audio protocol with others")
+            audio_role = AUDIO_PROTOCOLS[audio_protocols[0]]
+            if set(routes) != {audio_role}:
+                raise ProfileError(422, "invalid_profile_manifest",
+                                   f"profiles[{index}].routes must be exactly one '{audio_role}' route")
+        elif "text" not in routes or not set(routes) <= _CHAT_ROUTE_FIELDS:
             raise ProfileError(422, "invalid_profile_manifest", f"profiles[{index}].routes is invalid")
         defaults = value.get("defaults", {})
         if not isinstance(defaults, dict):
@@ -541,6 +580,10 @@ def validate_manifest(raw: object, *, accept=None) -> tuple[dict, dict[str, str]
             raise ProfileError(422, "invalid_profile_manifest", f"profiles[{index}].prefer_spot must be true or false")
         if prefer_spot and locality != "cloud_explicit":
             raise ProfileError(422, "invalid_profile_manifest", f"profiles[{index}].prefer_spot needs a cloud_explicit profile")
+        if audio_protocols and (defaults or prefer_spot):
+            # Chat request defaults and spot tiers have no meaning for audio.
+            raise ProfileError(422, "invalid_profile_manifest",
+                               f"profiles[{index}] is an audio profile: defaults and prefer_spot do not apply")
         profile = {
             "id": profile_id,
             "locality": locality,
@@ -567,8 +610,11 @@ def validate_manifest(raw: object, *, accept=None) -> tuple[dict, dict[str, str]
     if default_profile is not None:
         manifest["default_profile"] = default_profile
 
-    inventory = _inventory_by_name()
+    inventories = {modality: _inventory_by_name(modality)
+                   for modality in {profile_modality(profile) for profile in normalized_profiles}}
     for profile in normalized_profiles:
+        modality = profile_modality(profile)
+        inventory = inventories[modality]
         for role, model in profile["routes"].items():
             # A base-model reference binds to the route available now, within the
             # profile's locality (docs/adr/0002-layered-model-catalog.md R1): for
@@ -576,13 +622,16 @@ def validate_manifest(raw: object, *, accept=None) -> tuple[dict, dict[str, str]
             local = profile["locality"] in _LOCAL_LOCALITIES
             route = providers.base_model_route(model, locality="local_only" if local else profile["locality"],
                                                accept=accept)
-            if route is None and profile["locality"] == "trusted_local" and model not in inventory:
+            # Peers export chat models only, so only a chat route can be a peer's.
+            peer_eligible = profile["locality"] == "trusted_local" and modality == "chat"
+            if route is None and peer_eligible and model not in inventory:
                 peer = federation.manager().trusted_local_route(model)
                 route = peer.route_id if peer is not None else None
             if route is not None:
                 profile["routes"][role] = route
+            _check_route_modality(profile["routes"][role], modality, inventory)
             peer = federation.manager().trusted_local_row(profile["routes"][role]) if (
-                profile["locality"] == "trusted_local" and profile["routes"][role] not in inventory) else None
+                peer_eligible and profile["routes"][role] not in inventory) else None
             if peer is not None and not peer[1]:
                 # Bind only a route available now; the last-known-good row is for serving through outages.
                 raise ProfileError(422, "invalid_profile_route",
@@ -593,7 +642,8 @@ def validate_manifest(raw: object, *, accept=None) -> tuple[dict, dict[str, str]
                            if (spot := _spot_route(model, inventory)) is not None}
             if spot_routes:
                 profile["spot_routes"] = spot_routes
-    bindings = {profile["id"]: _binding_for(profile, inventory) for profile in normalized_profiles}
+    bindings = {profile["id"]: _binding_for(profile, inventories[profile_modality(profile)])
+                for profile in normalized_profiles}
     return manifest, bindings
 
 
@@ -766,32 +816,73 @@ def if_none_match_matches(header: str | None, current: str) -> bool:
     return False
 
 
+def _executable_profile(data: dict, namespace: str, profile_id: str, protocol: str) -> tuple[dict, dict]:
+    """The latest snapshot record in registry ``data`` and its profile ``profile_id``, when that
+    profile is enabled for ``protocol`` and executable."""
+    versions = data["namespaces"].get(namespace, [])
+    if not versions:
+        raise ProfileError(404, "profile_not_found", "Profile namespace not found")
+    record = versions[-1]
+    profile = next((item for item in record["manifest"]["profiles"] if item["id"] == profile_id), None)
+    if profile is None:
+        raise ProfileError(404, "profile_not_found", "Profile not found")
+    if protocol not in profile["protocols"]:
+        raise ProfileError(403, "profile_protocol_denied", "Profile is not enabled for this protocol")
+    if not _profile_is_executable(profile):
+        raise ProfileError(403, "profile_execution_unavailable", "Profile execution is unavailable for this policy")
+    return record, profile
+
+
+def _check_live_binding(profile: dict, record: dict, profile_id: str) -> None:
+    """Refuse a profile whose routes no longer bind as they did at registration."""
+    try:
+        live_binding = _binding_for(profile, _inventory_by_name(profile_modality(profile)))
+    except ProfileError as exc:
+        raise ProfileError(409, "profile_binding_changed", "Profile route binding changed; re-register the profile") from exc
+    if live_binding != record["bindings"].get(profile_id):
+        raise ProfileError(409, "profile_binding_changed", "Profile route binding changed; re-register the profile")
+
+
+def resolve_audio_profile(selector: object, *, modality: str, principal) -> ExecutionProfile:
+    """Bind ``profile:<ns>/<name>`` to its ``modality`` (``stt`` or ``tts``) route, with the
+    checks a chat profile gets: a consumer ``principal`` (required: None is refused, never
+    skipped) with the namespace and ``profiles:invoke`` permission, the protocol, the
+    locality/credential policy and the live endpoint binding."""
+    protocol = next((name for name, role in AUDIO_PROTOCOLS.items() if role == modality), None)
+    if protocol is None:
+        raise ValueError(f"not an audio modality: {modality!r}")
+    if principal is None:
+        raise ProfileError(401, "consumer_credential_required", "A consumer credential is required for profile invocation")
+    namespace, profile_id = parse_selector(selector)
+    if namespace not in principal.namespaces or "profiles:invoke" not in principal.permissions:
+        raise ProfileError(403, "profile_access_denied", "Consumer principal is not authorized for this profile")
+    with _lock, _file_lock(exclusive=False) as path:
+        record, profile = _executable_profile(_load(path), namespace, profile_id, protocol)
+        model = profile["routes"][modality]
+        _check_live_binding(profile, record, profile_id)
+        if providers.resolve(model) is None:
+            raise ProfileError(503, "profile_route_unavailable", "Profile route is unavailable")
+        return ExecutionProfile(
+            selector=str(selector),
+            profile_id=profile_id,
+            namespace=namespace,
+            gateway_version=record["gateway_version"],
+            model=model,
+            defaults={},
+            locality=profile["locality"],
+        )
+
+
 def resolve_execution(selector: object, *, protocol: str, has_image: bool) -> ExecutionProfile:
     namespace, profile_id = parse_selector(selector)
     with _lock, _file_lock(exclusive=False) as path:
-        data = _load(path)
-        versions = data["namespaces"].get(namespace, [])
-        if not versions:
-            raise ProfileError(404, "profile_not_found", "Profile namespace not found")
-        record = versions[-1]
-        profile = next((item for item in record["manifest"]["profiles"] if item["id"] == profile_id), None)
-        if profile is None:
-            raise ProfileError(404, "profile_not_found", "Profile not found")
-        if protocol not in profile["protocols"]:
-            raise ProfileError(403, "profile_protocol_denied", "Profile is not enabled for this protocol")
-        if not _profile_is_executable(profile):
-            raise ProfileError(403, "profile_execution_unavailable", "Profile execution is unavailable for this policy")
+        record, profile = _executable_profile(_load(path), namespace, profile_id, protocol)
         # Without a vision route, images go to the text route, which receives
         # a note in place of each image when it is text-only.
         role = "vision" if has_image and "vision" in profile["routes"] else "text"
         model = profile["routes"][role]
         spot = (profile.get("spot_routes") or {}).get(role)
-        try:
-            live_binding = _binding_for(profile, _inventory_by_name())
-        except ProfileError as exc:
-            raise ProfileError(409, "profile_binding_changed", "Profile route binding changed; re-register the profile") from exc
-        if live_binding != record["bindings"].get(profile_id):
-            raise ProfileError(409, "profile_binding_changed", "Profile route binding changed; re-register the profile")
+        _check_live_binding(profile, record, profile_id)
         peer = federation.manager().trusted_local_row(model) if profile["locality"] == "trusted_local" else None
         if not (peer[1] if peer is not None else providers.resolve(model)):
             availability = providers.model_availability(model) if peer is None else {}

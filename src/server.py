@@ -45,7 +45,7 @@ from src.responses import chat_to_responses, responses_result_events, responses_
 from src.signature_cache import store_from_extra_content
 from src.streaming import _flatten_list_content, translate_stream
 from src.translator import anthropic_to_openai, anthropic_to_openai_chat, openai_chat_to_anthropic, openai_to_anthropic
-from src import alerts, catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
+from src import alerts, audio, catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
 from src.usage import (
     anthropic_usage_to_openai_chat as convert_anthropic_usage_to_openai_chat,
     anthropic_usage_to_responses,
@@ -160,6 +160,7 @@ app = FastAPI(
 )
 app.include_router(admin_router)
 app.include_router(media.router)
+app.include_router(audio.router)
 
 DEFAULT_FIREWORKS_IMAGE_MAX_BYTES = 1_000_000
 DEFAULT_FIREWORKS_IMAGE_MAX_DIMENSION = 1600
@@ -252,13 +253,21 @@ def _chat_only_message(model: str, route: str) -> str:
             f"and POST /v1/responses, not {route}")
 
 
+_NON_CHAT_ROUTES = {
+    "image": ("generates images", "/v1/images/generations"),
+    "video": ("generates videos", "/v1/videos"),
+    "stt": ("transcribes speech", "/v1/audio/transcriptions"),
+    "tts": ("generates speech", "/v1/audio/speech"),
+}
+
+
 def _non_chat_model_message(model: str, info) -> str | None:
-    """Why a chat endpoint cannot serve ``model``: it generates images or video (ADR 0004)."""
+    """Why a chat endpoint cannot serve ``model``: it is a media or audio model (ADR 0004)."""
     modality = getattr(info, "modality", "chat")
     if modality == "chat":
         return None
-    route = "/v1/images/generations" if modality == "image" else "/v1/videos"
-    return f"Model '{model}' generates {modality}s, not chat; send requests to POST {route}"
+    what, route = _NON_CHAT_ROUTES[modality]
+    return f"Model '{model}' {what}, not chat; send requests to POST {route}"
 
 
 def _model_error_message(model: str) -> str:
@@ -428,14 +437,7 @@ def _provider_permitted(request: Request, provider: str) -> bool:
     reaches a ChatGPT plan, which is the owner's own."""
     if provider == chatgpt_auth.PROVIDER and getattr(request.state, "federation_source", None):
         return False
-    allowed = providers.provider_consumers(provider)
-    if allowed is None:
-        return True
-    identity = getattr(request.state, "auth_identity", None)
-    if identity is not None and identity.kind == "admin":
-        return True
-    principal = getattr(identity, "principal", None)
-    return principal is not None and principal.consumer in allowed
+    return providers.consumer_permitted(getattr(request.state, "auth_identity", None), provider)
 
 
 def _resolve_for(request: Request, model: object):
@@ -1992,7 +1994,7 @@ def _enable_openrouter_gemini_prompt_cache(req: dict) -> None:
 # The local federation paths are recorded under their own path: a peer's local work.
 # Generation requests are recorded too; reading a video job back is not (ADR 0004 section 2).
 _LEDGER_PATHS = {"/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/images/generations",
-                 "/v1/images/edits", "/v1/videos",
+                 "/v1/images/edits", "/v1/videos", "/v1/audio/transcriptions", "/v1/audio/speech",
                  *(f"{federation.LOCAL_FORWARD_PREFIX}/{name}" for name in ("chat/completions", "messages", "responses"))}
 
 
@@ -2900,7 +2902,7 @@ def _include_modality(request: Request) -> bool:
 
 
 def _media_model_rows(inventory: list[dict]) -> list[dict]:
-    """``/v1/models`` rows for available image and video models. An owner's custom profile
+    """``/v1/models`` rows for available image, video and audio models. An owner's custom profile
     (src.media_runtime) also names the curated model it builds on, as ``custom_base``, and what it is for,
     as ``custom_description``, when the owner described it."""
     return [

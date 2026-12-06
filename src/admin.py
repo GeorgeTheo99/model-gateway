@@ -7064,6 +7064,13 @@ _ADMIN_HTML = r"""
               .filter((c) => (c.namespaces || []).includes(ns))
               .map((c) => c.id);
           const route = (name) => (name ? modelLink(name) : "Not declared");
+          // A chat profile's text route, or an audio profile's one stt/tts route.
+          const mainRoute = (r) =>
+            r?.stt
+              ? "Speech to text: " + route(r.stt)
+              : r?.tts
+                ? "Text to speech: " + route(r.tts)
+                : route(r?.text);
           $("profiles").innerHTML = list
             .map((n) => {
               const s = n.latest;
@@ -7077,7 +7084,7 @@ _ADMIN_HTML = r"""
                 kv("Source revision", esc(text(s.source_revision))) +
                 kv("Default profile", esc(text(s.default_profile))) +
                 kv("Credentials", esc(holders(n.namespace).join(", ") || "None")) +
-                '</div><div class="scroll"><table class="inventory"><thead><tr><th>Profile</th><th>Locality</th><th>Text route</th><th>Vision route</th><th>Status</th></tr></thead><tbody>' +
+                '</div><div class="scroll"><table class="inventory"><thead><tr><th>Profile</th><th>Locality</th><th>Route</th><th>Vision route</th><th>Status</th></tr></thead><tbody>' +
                 s.profiles
                   .map(
                     (p) =>
@@ -7093,8 +7100,8 @@ _ADMIN_HTML = r"""
                           p.locality
                         ] || p.locality,
                       ) +
-                      '</td><td data-label="Text route">' +
-                      route(p.routes?.text) +
+                      '</td><td data-label="Route">' +
+                      mainRoute(p.routes) +
                       '</td><td data-label="Vision route">' +
                       route(p.routes?.vision) +
                       '</td><td data-label="Status">' +

@@ -24,6 +24,13 @@ modifications or re-quantization were performed.
 | `qwen3.8-27b-4bit.json` | https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/10c35caafbb80f7dc6a7a432cdd11af10a6d4818 |
 | `inkling-2-mini-oq3e.json` | https://huggingface.co/mlx-community/Inkling-2-Mini-oQ3e-mtp/tree/5552e32ec7a50fa8e9b0bfe2002aab72f8b78975 |
 
+The local AI runtime is built with oMLX's `audio` extra, which installs
+`phonemizer-fork` 3.3.2 (GPLv3+) and `espeakng-loader` 0.2.4, which bundles the
+eSpeak NG shared library (`libespeak-ng`, GPLv3+). Both are installed from PyPI
+into the runtime's own environment at `local-ai add`, not shipped in this
+repository or a companion payload; anyone redistributing a built runtime takes on
+their GPL obligations.
+
 Weights are downloaded on request (`model-gateway local-ai add`), not Git
 content. `src/model_payload.py` proves integrity against this release manifest;
 signing and a trusted distribution channel remain necessary for publisher
