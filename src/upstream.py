@@ -657,11 +657,12 @@ def _pool_ctx(pool: PoolContext | None, request: Request | None, provider: str) 
     return None
 
 
-def _pool_failover_candidates(pool: PoolContext | None) -> list[str]:
+def _pool_failover_candidates(pool: PoolContext | None, *, exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
     if pool is None or not pool.model_key:
         return []
     from src.providers import pool_candidates  # runtime import: avoid cycle
-    candidates = [c for c in pool_candidates(pool.model_key) if c != pool.provider]
+    skip = {pool.provider, *exclude}
+    candidates = [c for c in pool_candidates(pool.model_key) if c not in skip]
     # Known-down members remain a last resort, but must not remove the last
     # healthy member's normal retry budget. Recovery waits happen only after
     # those healthy attempts have been exhausted.
@@ -680,6 +681,7 @@ async def _send_with_pool(
     provider: str,
     request: Request | None,
     pool: PoolContext | None,
+    exclude_providers: set[str] | frozenset[str] = frozenset(),
 ) -> httpx.Response:
     """Run one send (post or stream-open) with ordered workspace-pool failover.
 
@@ -718,7 +720,18 @@ async def _send_with_pool(
             body = {**json, "model": info.provider_model_id}
         return info, *wired, body
 
-    candidates = [provider, *_pool_failover_candidates(pool)]
+    others = _pool_failover_candidates(pool, exclude=exclude_providers)
+    # When retrying after a failed attempt on ``provider`` (in ``exclude_providers``),
+    # prefer untried healthy pool members first; if none are resolvable, fall back
+    # to retrying ``provider`` itself.
+    if provider in exclude_providers:
+        preferred = [c for c in others if not is_tripped(c) and candidate_route(c) is not None]
+        if preferred:
+            candidates = [*preferred, provider, *(c for c in others if c not in preferred)]
+        else:
+            candidates = [provider, *others]
+    else:
+        candidates = [provider, *others]
     resp = None
     last_error = None
     previous = provider
@@ -726,7 +739,7 @@ async def _send_with_pool(
         for index, candidate in enumerate(candidates):
             await _raise_if_disconnected(request)
             cand_endpoint, cand_headers, cand_json = endpoint, headers, json
-            if index:
+            if candidate != provider:
                 # Resolve just in time: a concurrent OAuth refresh/config reload
                 # may have changed this workspace while the primary was running.
                 route = candidate_route(candidate)
@@ -734,8 +747,10 @@ async def _send_with_pool(
                     continue
                 info, cand_endpoint, cand_headers, cand_json = route
                 ctx = getattr(request.state, "ledger_ctx", None) if request is not None else None
-                if isinstance(ctx, dict) and pool is not None and pool.provider_model_id:
-                    ctx["provider_model_id"] = info.provider_model_id  # the upstream id this member serves
+                if isinstance(ctx, dict):
+                    ctx["provider"] = candidate
+                    if pool is not None and pool.provider_model_id:
+                        ctx["provider_model_id"] = info.provider_model_id  # the upstream id this member serves
                 if resp is not None:
                     # No need to drain an error body on a discarded route.
                     await resp.aclose()
@@ -744,8 +759,14 @@ async def _send_with_pool(
                     "pool-failover: %s → workspace %r after failure on %r",
                     pool.model_key, candidate, previous,
                 )
+            elif index:
+                ctx = getattr(request.state, "ledger_ctx", None) if request is not None else None
+                if isinstance(ctx, dict):
+                    ctx["provider"] = provider
+                    if pool is not None and pool.provider_model_id:
+                        ctx["provider_model_id"] = pool.provider_model_id
             backups = [backup for backup in candidates[index + 1:]
-                       if candidate_route(backup) is not None]
+                       if backup == provider or candidate_route(backup) is not None]
             has_backup = bool(backups)
             # A resolvable but tripped workspace is a last resort, not a
             # reason to take retry attempts away from this healthy member.
@@ -764,10 +785,14 @@ async def _send_with_pool(
                 last_error = exc
                 continue
             if not has_backup or not _pool_eligible_status(resp.status_code):
+                if request is not None:
+                    request.state.served_provider = candidate
                 result, resp = resp, None  # transfer ownership to the caller
                 return result
         # All remaining backups may have disappeared during an in-flight send.
         if resp is not None:
+            if request is not None:
+                request.state.served_provider = previous
             result, resp = resp, None
             return result
         raise last_error
@@ -905,6 +930,7 @@ async def _retry_send_stream_with_model_fallback(
     provider: str = "",
     request: Request | None = None,
     pool: PoolContext | None = None,
+    exclude_providers: set[str] | frozenset[str] = frozenset(),
 ) -> httpx.Response:
     spot = _spot_fallback_for(request, json)
     if spot is not None:
@@ -916,6 +942,7 @@ async def _retry_send_stream_with_model_fallback(
         _retry_send_stream, client, endpoint,
         json=json, headers=headers, provider=provider, request=request,
         pool=_pool_ctx(pool, request, provider),
+        exclude_providers=exclude_providers,
     )
 
     requested_model = json.get("model", "")

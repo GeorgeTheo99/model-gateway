@@ -23,7 +23,7 @@ def _gen_msg_id() -> str:
     return "msg_" + secrets.token_hex(12)
 
 
-def anthropic_to_openai(body: dict) -> dict:
+def anthropic_to_openai(body: dict, *, warn_missing_signatures: bool = True) -> dict:
     """Convert Anthropic Messages API request to OpenAI Chat Completions format.
 
     Strips cache_control blocks (Fireworks uses automatic prefix caching,
@@ -151,7 +151,7 @@ def anthropic_to_openai(body: dict) -> dict:
                     inject_into_tool_call(tc)
                     if not had_ec and tc.get("extra_content"):
                         log.info("signature_cache: injected cached thought_signature for tool_use %s (%s)", block["id"], block["name"])
-                    elif not had_ec and not tc.get("extra_content") and not tool_calls:
+                    elif warn_missing_signatures and not had_ec and not tc.get("extra_content") and not tool_calls:
                         # First tool_call in this step lacks a signature — Gemini will reject this
                         log.warning("signature_cache: NO cached thought_signature for first tool_use %s (%s) — Gemini may reject", block["id"], block["name"])
                     tool_calls.append(tc)

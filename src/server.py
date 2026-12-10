@@ -166,6 +166,8 @@ DEFAULT_FIREWORKS_IMAGE_MAX_BYTES = 1_000_000
 DEFAULT_FIREWORKS_IMAGE_MAX_DIMENSION = 1600
 DEFAULT_FIREWORKS_IMAGE_TOTAL_MAX_BYTES = 8_000_000
 STREAM_READ_TIMEOUT_SECONDS = int(os.environ.get("MODEL_GATEWAY_STREAM_READ_TIMEOUT_SECONDS", "900"))
+# Retries when an upstream stream ends with finish_reason="error" before any output.
+STREAM_FINISH_ERROR_RETRIES = int(os.environ.get("MODEL_GATEWAY_STREAM_FINISH_ERROR_RETRIES", "2"))
 MODEL_GATEWAY_MAX_REQUEST_BODY_BYTES = 64_000_000
 # A text-only model gets this note in place of each image. It matches Pi's own
 # placeholder, so a conversation reads the same whichever side omitted it.
@@ -688,6 +690,18 @@ def _inject_responses_instruction(req: dict, instruction: str) -> None:
 
 def _is_openrouter_gemini(info) -> bool:
     return info.provider == "openrouter" and info.provider_model_id.startswith("google/gemini")
+
+
+def _needs_gemini_thought_signatures(info) -> bool:
+    """Return True when the upstream route expects Gemini thought signatures."""
+    if getattr(info, "protocol", "") == "anthropic":
+        return False
+    quirks = getattr(info, "quirks", frozenset()) or frozenset()
+    return (
+        "gemini_thought_signatures" in quirks
+        or getattr(info, "provider", "") == "google"
+        or _is_openrouter_gemini(info)
+    )
 
 
 # Chat Completions upstreams that use prompt_cache_key; any other may refuse a field it doesn't
@@ -3113,7 +3127,7 @@ async def create_response(request: Request):
     except ValueError:
         return _error_openai(400, "invalid_request_error", "Invalid JSON body")
 
-    profile_vision_body = responses_to_chat(body)
+    profile_vision_body = responses_to_chat(body, warn_missing_signatures=False)
     profile_error = _prepare_profile_execution(
         request,
         "/v1/responses",
@@ -3173,7 +3187,7 @@ async def _serve_responses(request: Request, body: dict, model: str):
     # Images are inspected on the Chat translation. A vision model keeps its
     # Responses body unchanged; for a text-only one each image becomes a note,
     # in the native body too, so native Responses routes keep their path.
-    vision_chat = responses_to_chat(body)
+    vision_chat = responses_to_chat(body, warn_missing_signatures=_needs_gemini_thought_signatures(info))
     images_omitted, image_error = _prepare_images(vision_chat, model, info, "/v1/responses", _error_openai)
     if image_error:
         return image_error
@@ -4116,12 +4130,71 @@ async def _passthrough_stream(endpoint: str, body: dict, headers: dict, provider
         return upstream_error_openai(resp, err_body.decode(errors="replace"), "Provider")
 
     async def stream_generator():
+        nonlocal resp
         try:
             calls: dict[tuple[int, int], dict] = {}  # (choice, tool index) -> merged call
-            async for line in resp.aiter_lines():
-                if capture_thought_signatures and line.startswith("data:"):
-                    _merge_stream_tool_calls(line, calls)
-                yield (line + "\n").encode()
+            attempt = 0
+            failed_providers: set[str] = set()
+            while True:
+                # Hold lines back until the model emits real output, so an
+                # upstream finish_reason="error" before any output can be retried.
+                pending: list[str] = []
+                committed = False
+                errored = False
+                served_provider = (
+                    getattr(getattr(request, "state", None), "served_provider", None)
+                    or provider
+                )
+                async for line in resp.aiter_lines():
+                    if capture_thought_signatures and line.startswith("data:"):
+                        _merge_stream_tool_calls(line, calls)
+                    has_output, error_chunk = _inspect_stream_line(line)
+                    if error_chunk is not None:
+                        log.warning(
+                            "Provider stream finish_reason=error for %s on %s (attempt %d, output_sent=%s): %s",
+                            body.get("model"), served_provider or "?", attempt + 1, committed or has_output, error_chunk[:2000],
+                        )
+                        if not (committed or has_output) and attempt < STREAM_FINISH_ERROR_RETRIES:
+                            errored = True
+                            break
+                    if committed:
+                        yield (line + "\n").encode()
+                        continue
+                    pending.append(line)
+                    if has_output or error_chunk is not None:
+                        committed = True
+                        for held in pending:
+                            yield (held + "\n").encode()
+                        pending.clear()
+                if not errored:
+                    for held in pending:
+                        yield (held + "\n").encode()
+                    break
+                attempt += 1
+                if served_provider:
+                    failed_providers.add(served_provider)
+                calls.clear()
+                await resp.aclose()
+                retry_kwargs = {"provider": provider, "request": request}
+                if failed_providers:
+                    retry_kwargs["exclude_providers"] = frozenset(failed_providers)
+                try:
+                    resp = await _retry_send_stream_with_model_fallback(
+                        client, endpoint, json=body, headers=headers,
+                        **retry_kwargs,
+                    )
+                except TypeError:
+                    # Test doubles with the legacy signature do not accept exclude_providers.
+                    retry_kwargs.pop("exclude_providers", None)
+                    resp = await _retry_send_stream_with_model_fallback(
+                        client, endpoint, json=body, headers=headers,
+                        **retry_kwargs,
+                    )
+                if resp.status_code != 200:
+                    err_body = (await resp.aread()).decode(errors="replace")
+                    log.warning("Provider stream retry failed with HTTP %s: %s", resp.status_code, err_body[:500])
+                    yield _stream_error_event(f"Provider stream retry failed with HTTP {resp.status_code}")
+                    return
             for call in calls.values():
                 _capture_gemini_thought_signatures({"tool_calls": [call]})
         except httpx.TimeoutException as exc:
@@ -4139,6 +4212,28 @@ async def _passthrough_stream(endpoint: str, body: dict, headers: dict, provider
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
     )
+
+
+def _inspect_stream_line(line: str) -> tuple[bool, str | None]:
+    """Return (carries model output, raw chunk if finish_reason is "error")."""
+    if not line.startswith("data:"):
+        return False, None
+    raw = line[5:].strip()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False, None
+    has_output = False
+    error_chunk = None
+    for choice in data.get("choices") or () if isinstance(data, dict) else ():
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        if any(delta.get(k) for k in ("content", "reasoning_content", "reasoning", "reasoning_text", "reasoning_details", "tool_calls")):
+            has_output = True
+        if choice.get("finish_reason") == "error":
+            error_chunk = raw
+    return has_output, error_chunk
 
 
 def _merge_stream_tool_calls(line: str, calls: dict) -> None:
@@ -4283,7 +4378,7 @@ async def messages(request: Request):
     except ValueError:
         return _error(400, "invalid_request_error", "Invalid JSON body")
 
-    profile_vision_body = anthropic_to_openai(body)
+    profile_vision_body = anthropic_to_openai(body, warn_missing_signatures=False)
     profile_error = _prepare_profile_execution(
         request,
         "/v1/messages",
@@ -4348,7 +4443,7 @@ async def _serve_messages(request: Request, body: dict, model: str):
     # model keeps the Messages body unchanged. For a text-only one each image
     # becomes a note, in the native body too, so Anthropic routes keep their
     # request semantics (cache controls, tool-choice extensions, metadata).
-    vision_chat = anthropic_to_openai(body)
+    vision_chat = anthropic_to_openai(body, warn_missing_signatures=_needs_gemini_thought_signatures(info))
     _, image_error = _prepare_images(vision_chat, model, info, "/v1/messages", _error)
     if image_error:
         return image_error

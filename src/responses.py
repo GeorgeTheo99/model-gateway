@@ -71,7 +71,7 @@ def _reasoning_item(text: str, *, item_id: str | None = None, status: str = "com
     }
 
 
-def responses_to_chat(body: dict) -> dict:
+def responses_to_chat(body: dict, *, warn_missing_signatures: bool = True) -> dict:
     """Convert OpenAI Responses API request to Chat Completions format.
 
     Handles:
@@ -174,7 +174,7 @@ def responses_to_chat(body: dict) -> dict:
                 tc_out = messages[-1]["tool_calls"][0]
                 if not item.get("extra_content") and tc_out.get("extra_content"):
                     log.info("signature_cache: injected cached thought_signature for function_call %s (%s)", item.get("call_id", ""), item.get("name", ""))
-                elif not item.get("extra_content") and not tc_out.get("extra_content"):
+                elif warn_missing_signatures and not item.get("extra_content") and not tc_out.get("extra_content"):
                     log.warning("signature_cache: NO cached thought_signature for function_call %s (%s) — Gemini may reject", item.get("call_id", ""), item.get("name", ""))
 
             elif item_type == "function_call_output":
