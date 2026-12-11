@@ -398,3 +398,108 @@ def test_canonical_model_listing_reflects_active_google_vs_openrouter_fallback(m
     providers.note_provider_credits_exhausted("google")
     assert neon_row()["owned_by"] == "openrouter"
     assert neon_row()["display_name"] == "Gemini 4 Neon (OpenRouter)"
+
+
+def test_streaming_chat_completions_preserves_google_thought_signatures_for_pi_tool_loops(monkeypatch, tmp_path):
+    """End-to-end regression for `pi gneon`: Google's v1beta/openai endpoint
+    emits extra_content.google.thought_signature without tool_call.index during
+    streaming, Pi strips extra_content on the follow-up turn, and Google rejects
+    replayed tool_calls missing thought_signature with HTTP 400."""
+    from src import signature_cache
+
+    signature_cache._cache.clear()
+    _configure(monkeypatch, tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "generativelanguage.googleapis.com"
+        body = json.loads(request.content.decode())
+        for msg in body.get("messages", []):
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                first_tc = msg["tool_calls"][0]
+                sig = ((first_tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                if not sig:
+                    return httpx.Response(
+                        400,
+                        json=[
+                            {
+                                "error": {
+                                    "code": 400,
+                                    "message": (
+                                        "Function call is missing a thought_signature in functionCall parts. "
+                                        "Additional data, function call `default_api:web_fetch` , position 2."
+                                    ),
+                                    "status": "INVALID_ARGUMENT",
+                                }
+                            }
+                        ],
+                    )
+                assert sig == "REAL-NEON-SIG"
+                # Parallel second call must not receive a synthetic extra_content when first call is signed.
+                assert "extra_content" not in msg["tool_calls"][1]
+                sse_done = (
+                    'data: {"id":"g2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Fetched both pages."},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_done.encode())
+
+        # Turn 1: stream two parallel tool calls without tool_call.index, signature on first only.
+        sse_turn1 = (
+            'data: {"id":"g1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{'
+            '"extra_content":{"google":{"thought_signature":"REAL-NEON-SIG"}},'
+            '"function":{"arguments":"{\\"url\\":\\"https://one.example\\"}","name":"web_fetch"},'
+            '"id":"call_neon_1","type":"function"}]}}]}\n\n'
+            'data: {"id":"g1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{'
+            '"function":{"arguments":"{\\"url\\":\\"https://two.example\\"}","name":"web_fetch"},'
+            '"id":"call_neon_2","type":"function"}]}}]}\n\n'
+            'data: {"id":"g1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_turn1.encode())
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=httpx.MockTransport(handler), **kw))
+    client = TestClient(server.app)
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch a URL",
+                "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+            },
+        }
+    ]
+
+    r1 = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={"model": "gemini-4-neon", "stream": True, "tools": tools, "messages": [{"role": "user", "content": "fetch"}]},
+    )
+    assert r1.status_code == 200, r1.text
+    assert "call_neon_1" in r1.text and "call_neon_2" in r1.text
+
+    # Turn 2: simulate Pi's openai-completions replay (extra_content stripped from tool_calls).
+    r2 = client.post(
+        "/v1/chat/completions",
+        headers=ADMIN,
+        json={
+            "model": "gemini-4-neon",
+            "stream": True,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "fetch"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_neon_1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://one.example"}'}},
+                        {"id": "call_neon_2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://two.example"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_neon_1", "content": "page 1"},
+                {"role": "tool", "tool_call_id": "call_neon_2", "content": "page 2"},
+            ],
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert "Fetched both pages." in r2.text

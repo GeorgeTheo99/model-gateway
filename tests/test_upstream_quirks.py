@@ -1193,3 +1193,114 @@ def test_openrouter_ai_studio_flex_pins_the_flex_endpoint_without_fallbacks():
     req = {"messages": [], "provider": {"sort": "price", "only": ["google-vertex"], "allow_fallbacks": True}}
     assert _apply_openai_request_quirks(req, info) is None
     assert req["provider"] == {"sort": "price", "only": ["google-ai-studio/flex"], "allow_fallbacks": False}
+
+
+def test_google_openai_compat_stream_parallel_tool_calls_without_index_capture_and_replay():
+    from src import server, signature_cache
+
+    signature_cache._cache.clear()
+    calls = {}
+    # Google's v1beta/openai streaming omits tool_call.index and attaches
+    # extra_content.google.thought_signature only on the first parallel call.
+    server._merge_stream_tool_calls(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{'
+        '"id":"call_g1","type":"function","function":{"name":"web_fetch","arguments":"{\\"url\\":\\"https://a.example\\"}"},'
+        '"extra_content":{"google":{"thought_signature":"GOOGLE-SIG-1"}}}]}}]}',
+        calls,
+    )
+    server._merge_stream_tool_calls(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{'
+        '"id":"call_g2","type":"function","function":{"name":"web_fetch","arguments":"{\\"url\\":\\"https://b.example\\"}"}}]}}]}',
+        calls,
+    )
+    assert len(calls) == 2
+    for call in calls.values():
+        server._capture_gemini_thought_signatures({"tool_calls": [call]})
+
+    google_info = SimpleNamespace(provider="google", provider_model_id="gemini-4-neon", quirks=frozenset())
+    req = {
+        "messages": [
+            {"role": "user", "content": "fetch both"},
+            # Turn 1 from another model (uncached): first call gets skip sentinel, second stays clean.
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_old_1", "type": "function", "function": {"name": "read", "arguments": '{"path":"x"}'}},
+                    {"id": "call_old_2", "type": "function", "function": {"name": "read", "arguments": '{"path":"y"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_old_1", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_old_2", "content": "ok"},
+            # Turn 2 from Google (Pi stripped extra_content): first call gets real signature, second stays clean.
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_g1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://a.example"}'}},
+                    {"id": "call_g2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://b.example"}'}},
+                ],
+            },
+        ],
+    }
+    assert _apply_openai_request_quirks(req, google_info) is None
+
+    old_calls = req["messages"][1]["tool_calls"]
+    assert old_calls[0]["extra_content"] == {"google": {"thought_signature": "skip_thought_signature_validator"}}
+    assert "extra_content" not in old_calls[1]
+
+    replayed_calls = req["messages"][4]["tool_calls"]
+    assert replayed_calls[0]["extra_content"] == {"google": {"thought_signature": "GOOGLE-SIG-1"}}
+    assert "extra_content" not in replayed_calls[1]
+
+
+def test_openrouter_gemini_preserves_native_reasoning_details_and_bridges_cross_provider_signatures():
+    from src import server, signature_cache
+
+    signature_cache._cache.clear()
+    calls = {}
+    # OpenRouter streams tool_calls + encrypted reasoning_details with id matching tool_call.id.
+    server._merge_stream_tool_calls(
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{'
+        '"index":0,"id":"call_or_1","type":"function","function":{"name":"web_fetch","arguments":"{\\"url\\":\\"https://c.example\\"}"}}]}}]}',
+        calls,
+    )
+    server._merge_stream_tool_calls(
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{'
+        '"type":"reasoning.encrypted","format":"google-gemini-v1","id":"call_or_1","data":"OR-ENC-SIG"}]}}]}',
+        calls,
+    )
+    for call in calls.values():
+        server._capture_gemini_thought_signatures({"tool_calls": [call]})
+
+    or_info = SimpleNamespace(provider="openrouter", provider_model_id="google/gemini-4-neon", quirks=frozenset())
+    # When Pi replays OpenRouter's native reasoning_details, leave tool_calls untouched.
+    native_or_req = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_details": [{"type": "reasoning.encrypted", "format": "google-gemini-v1", "id": "call_or_1", "data": "OR-ENC-SIG"}],
+                "tool_calls": [{"id": "call_or_1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://c.example"}'}}],
+            }
+        ]
+    }
+    assert _apply_openai_request_quirks(native_or_req, or_info) is None
+    assert "extra_content" not in native_or_req["messages"][0]["tool_calls"][0]
+
+    # If the session switches/recovers onto direct Google, inject the captured signature into extra_content.
+    google_info = SimpleNamespace(provider="google", provider_model_id="gemini-4-neon", quirks=frozenset())
+    to_google_req = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_details": [{"type": "reasoning.encrypted", "format": "google-gemini-v1", "id": "call_or_1", "data": "OR-ENC-SIG"}],
+                "tool_calls": [{"id": "call_or_1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://c.example"}'}}],
+            }
+        ]
+    }
+    assert _apply_openai_request_quirks(to_google_req, google_info) is None
+    assert to_google_req["messages"][0]["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "OR-ENC-SIG"}
+    }

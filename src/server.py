@@ -689,7 +689,15 @@ def _inject_responses_instruction(req: dict, instruction: str) -> None:
 
 
 def _is_openrouter_gemini(info) -> bool:
-    return info.provider == "openrouter" and info.provider_model_id.startswith("google/gemini")
+    return (
+        getattr(info, "provider", "") == "openrouter"
+        and (getattr(info, "provider_model_id", "") or "").startswith("google/gemini")
+    )
+
+
+def _is_google_provider(info) -> bool:
+    provider = getattr(info, "provider", "") or ""
+    return bool(provider) and catalog.canonical_provider(provider) == "google"
 
 
 def _needs_gemini_thought_signatures(info) -> bool:
@@ -699,7 +707,7 @@ def _needs_gemini_thought_signatures(info) -> bool:
     quirks = getattr(info, "quirks", frozenset()) or frozenset()
     return (
         "gemini_thought_signatures" in quirks
-        or getattr(info, "provider", "") == "google"
+        or _is_google_provider(info)
         or _is_openrouter_gemini(info)
     )
 
@@ -874,6 +882,10 @@ def _apply_openai_request_quirks(req: dict, info) -> str | None:
 
     if "gemini_thought_signatures" in quirks:
         _replay_gemini_thought_signatures(req)
+    elif _is_google_provider(info):
+        _replay_google_thought_signatures(req)
+    elif _is_openrouter_gemini(info):
+        _replay_google_thought_signatures(req, skip_if_reasoning_details=True)
 
     if "gemini_tool_schema" in quirks:
         tools = req.get("tools")
@@ -905,11 +917,71 @@ def _gemini_signature_key(tool_call: dict) -> str:
     return "gemini:" + json.dumps([fn.get("name"), args])
 
 
+def _google_thought_signature(tool_call: dict) -> str | None:
+    ec = tool_call.get("extra_content")
+    if not isinstance(ec, dict):
+        return None
+    google = ec.get("google")
+    if not isinstance(google, dict):
+        return None
+    sig = google.get("thought_signature")
+    return sig if isinstance(sig, str) and sig else None
+
+
+def _set_google_thought_signature(tool_call: dict, sig: str) -> None:
+    ec = tool_call.get("extra_content")
+    if not isinstance(ec, dict):
+        ec = {}
+        tool_call["extra_content"] = ec
+    google = ec.get("google")
+    if not isinstance(google, dict):
+        google = {}
+        ec["google"] = google
+    google["thought_signature"] = sig
+
+
+def _has_encrypted_reasoning_details(message: dict) -> bool:
+    details = message.get("reasoning_details")
+    if not isinstance(details, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("type") == "reasoning.encrypted"
+        and isinstance(item.get("data"), str)
+        and bool(item["data"])
+        for item in details
+    )
+
+
 def _capture_gemini_thought_signatures(message: dict) -> None:
-    """Cache per-call ``thoughtSignature`` values Databricks returns for Gemini."""
+    """Cache per-call thought signatures from Databricks, Google OpenAI-compat, or OpenRouter."""
+    encrypted_by_id: dict[str, str] = {}
+    for item in message.get("reasoning_details") or ():
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "reasoning.encrypted"
+            and isinstance(item.get("data"), str)
+            and item["data"]
+            and item.get("format") in (None, "google-gemini-v1")
+        ):
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id:
+                signature_cache.store(item_id, item["data"])
+                encrypted_by_id[item_id] = item["data"]
+
     for tool_call in message.get("tool_calls") or ():
-        if isinstance(tool_call, dict) and isinstance(tool_call.get("thoughtSignature"), str):
-            signature_cache.store(_gemini_signature_key(tool_call), tool_call["thoughtSignature"])
+        if not isinstance(tool_call, dict):
+            continue
+        tc_id = tool_call.get("id")
+        sig = tool_call.get("thoughtSignature")
+        if not isinstance(sig, str) or not sig:
+            sig = _google_thought_signature(tool_call)
+        if (not isinstance(sig, str) or not sig) and isinstance(tc_id, str) and tc_id:
+            sig = encrypted_by_id.get(tc_id) or signature_cache.lookup(tc_id)
+        if isinstance(sig, str) and sig:
+            signature_cache.store(_gemini_signature_key(tool_call), sig)
+            if isinstance(tc_id, str) and tc_id:
+                signature_cache.store(tc_id, sig)
 
 
 def _replay_gemini_thought_signatures(req: dict) -> None:
@@ -922,6 +994,45 @@ def _replay_gemini_thought_signatures(req: dict) -> None:
                 tool_call["thoughtSignature"] = (
                     signature_cache.lookup(_gemini_signature_key(tool_call)) or _GEMINI_SKIP_SIGNATURE
                 )
+
+
+def _replay_google_thought_signatures(req: dict, *, skip_if_reasoning_details: bool = False) -> None:
+    """Restore ``extra_content.google.thought_signature`` stripped from assistant tool_calls.
+
+    Google's OpenAI-compatible Chat Completions endpoint emits a thought signature
+    on the first tool call of a model step (and omits it on subsequent parallel
+    calls in the same step). Clients such as Pi strip ``extra_content`` when
+    replaying history, which causes Google to reject the follow-up turn with
+    HTTP 400 ``Function call is missing a thought_signature in functionCall parts``.
+    """
+    for message in req.get("messages") or ():
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
+            continue
+        if skip_if_reasoning_details and _has_encrypted_reasoning_details(message):
+            continue
+        has_signature = False
+        first_tool_call: dict | None = None
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            if first_tool_call is None:
+                first_tool_call = tool_call
+            if _google_thought_signature(tool_call):
+                has_signature = True
+                continue
+            tc_id = tool_call.get("id")
+            sig = (
+                (signature_cache.lookup(tc_id) if isinstance(tc_id, str) and tc_id else None)
+                or signature_cache.lookup(_gemini_signature_key(tool_call))
+            )
+            if sig:
+                _set_google_thought_signature(tool_call, sig)
+                has_signature = True
+        if not has_signature and first_tool_call is not None:
+            _set_google_thought_signature(first_tool_call, _GEMINI_SKIP_SIGNATURE)
 
 
 # JSON Schema keywords Gemini's function-declaration Schema rejects with
@@ -3676,7 +3787,7 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
 
     log.info("OpenAI %s -> %s (stream=%s, thinking=%s)", model, info.provider, is_stream, thinking_enabled)
 
-    capture = "gemini_thought_signatures" in info.quirks
+    capture = _needs_gemini_thought_signatures(info)
     if is_stream:
         _maybe_stream_options(body, info)
         return await _passthrough_stream(endpoint, body, fwd, provider=info.provider, request=request,
@@ -4243,17 +4354,41 @@ def _merge_stream_tool_calls(line: str, calls: dict) -> None:
     except ValueError:
         return
     for choice in data.get("choices") or () if isinstance(data, dict) else ():
-        delta = choice.get("delta") if isinstance(choice, dict) else None
-        for tc in (delta or {}).get("tool_calls") or ():
+        if not isinstance(choice, dict):
+            continue
+        choice_idx = choice.get("index", 0)
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        for item in delta.get("reasoning_details") or ():
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "reasoning.encrypted"
+                and isinstance(item.get("data"), str)
+                and item["data"]
+                and item.get("format") in (None, "google-gemini-v1")
+                and isinstance(item.get("id"), str)
+                and item["id"]
+            ):
+                signature_cache.store(item["id"], item["data"])
+        for tc in delta.get("tool_calls") or ():
             if not isinstance(tc, dict):
                 continue
-            call = calls.setdefault((choice.get("index", 0), tc.get("index", 0)),
-                                    {"function": {"name": "", "arguments": ""}})
+            tc_idx = tc.get("index")
+            if isinstance(tc_idx, int) and not isinstance(tc_idx, bool):
+                key = (choice_idx, tc_idx)
+            elif isinstance(tc.get("id"), str) and tc["id"]:
+                key = (choice_idx, f"id:{tc['id']}")
+            else:
+                key = next((k for k in reversed(calls) if k[0] == choice_idx), (choice_idx, 0))
+            call = calls.setdefault(key, {"function": {"name": "", "arguments": ""}})
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
             if tc.get("id"):
                 call["id"] = tc["id"]
             if tc.get("thoughtSignature"):
                 call["thoughtSignature"] = tc["thoughtSignature"]
+            if _google_thought_signature(tc):
+                call["extra_content"] = tc["extra_content"]
             call["function"]["name"] += fn.get("name") or ""
             call["function"]["arguments"] += fn.get("arguments") or ""
 
@@ -4325,11 +4460,18 @@ async def _collect_stream(resp: httpx.Response) -> dict:
                 reasoning_content += reasoning_delta
 
             for tc in delta.get("tool_calls") or []:
-                idx = tc.get("index", 0)
+                raw_idx = tc.get("index")
+                tc_id = tc.get("id", "")
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                    idx = raw_idx
+                elif tc_id:
+                    idx = next((k for k, v in tool_calls.items() if v.get("id") == tc_id), len(tool_calls))
+                else:
+                    idx = max(tool_calls, default=0)
                 fn = tc.get("function", {})
                 if idx not in tool_calls:
                     tool_calls[idx] = {
-                        "id": tc.get("id", ""),
+                        "id": tc_id,
                         "type": "function",
                         "function": {"name": fn.get("name", ""), "arguments": ""},
                     }
