@@ -176,6 +176,36 @@ def _drop_image_input_hint(alias_entry: dict) -> None:
         del alias_entry["pi"]
 
 
+def _set_bare_route_pi_id(alias_entry: dict, entry: dict, provider: str) -> None:
+    """Send a bare models.dev route's bare ``name`` from Pi instead of a
+    provider-prefixed ``provider_model_id``.
+
+    ``src.providers.base_model_route`` applies ``catalog.provider_preference``
+    and cost-limit / depleted-credit fallback only when callers request the
+    bare route's ``name`` or ``alias`` (not ``google/gemini-4-neon`` or
+    ``accounts/fireworks/models/kimi-k3``). Setting ``pi.id`` keeps the
+    ``cloud:<provider_model_id>`` key and ``provider_model_id`` field intact
+    while letting Pi shortcuts follow provider ranking and fallback. Anthropic
+    routes are skipped because ``pi-shared`` forwards their id to
+    ``claude-bridge``, which expects hyphenated Anthropic ids.
+    """
+    name = entry.get("name")
+    if not name or name != entry.get("base_model"):
+        return
+    if (entry.get("origin") or {}).get("profile") != "models.dev":
+        return
+    if provider == "anthropic":
+        return
+    if entry.get("provider_model_id") == name:
+        return
+    hints = alias_entry.get("pi")
+    if isinstance(hints, dict) and hints.get("id"):
+        return
+    merged = dict(hints) if isinstance(hints, dict) else {}
+    merged["id"] = name
+    alias_entry["pi"] = merged
+
+
 def _effective_provider(entry: dict, config: dict, config_path: Path = DEFAULT_CONFIG) -> str:
     """The provider a model actually routes to.
 
@@ -345,6 +375,7 @@ def render_model_aliases(
             alias_entry["provider_model_id"] = entry.get("provider_model_id", "")
             alias_entry["context"] = entry.get("context", 32768)
             alias_entry["max_output_tokens"] = entry.get("max_output_tokens", 32768)
+            _set_bare_route_pi_id(alias_entry, entry, provider)
         aliases[key] = alias_entry
 
     if collisions:

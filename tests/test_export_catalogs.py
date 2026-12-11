@@ -491,3 +491,72 @@ def test_curated_models_are_exported_by_reference(tmp_path, monkeypatch):
     aliases = json.loads(out.read_text())
     assert aliases["cloud:accounts/fireworks/models/glm-5p3"]["name"] == "glm-5.3-fw"
     assert json.loads(mi.read_text())["llm"] == []
+
+
+def test_bare_models_dev_routes_export_bare_pi_id():
+    """Bare models.dev routes whose provider_model_id differs from their bare
+    name set pi.id = name so Pi shortcuts follow provider_preference and
+    cost-limit/depleted-credit fallback, while Anthropic and suffixed routes
+    keep their provider_model_id."""
+    import scripts.export_catalogs as exp
+
+    entries = [
+        {
+            "name": "gemini-4-neon",
+            "base_model": "gemini-4-neon",
+            "alias": "gneon",
+            "provider": "openrouter",
+            "provider_model_id": "google/gemini-4-neon",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+            "pi": {"name": "Gemini 4 Neon"},
+        },
+        {
+            "name": "kimi-k3",
+            "base_model": "kimi-k3",
+            "alias": "kimi3",
+            "provider": "fireworks",
+            "provider_model_id": "accounts/fireworks/models/kimi-k3",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+        },
+        {
+            "name": "gpt-6.2-sol",
+            "base_model": "gpt-6.2-sol",
+            "alias": "gpt62sol",
+            "provider": "openai",
+            "provider_model_id": "gpt-6.2-sol",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+        },
+        {
+            "name": "claude-opus-5.5",
+            "base_model": "claude-opus-5.5",
+            "alias": "claudeopus55",
+            "provider": "anthropic",
+            "provider_model_id": "claude-opus-5-5",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+        },
+        {
+            "name": "grok-4.7-or",
+            "base_model": "grok-4.7",
+            "alias": "grok47",
+            "provider": "openrouter",
+            "provider_model_id": "x-ai/grok-4.7",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+        },
+        {
+            "name": "custom-bare",
+            "base_model": "custom-bare",
+            "alias": "custombare",
+            "provider": "openrouter",
+            "provider_model_id": "vendor/custom-bare",
+            "origin": {"layer": "shipped", "profile": "models.dev"},
+            "pi": {"id": "explicit-id"},
+        },
+    ]
+
+    aliases = exp.render_model_aliases(entries, config={})
+    assert aliases["cloud:google/gemini-4-neon"]["pi"] == {"name": "Gemini 4 Neon", "id": "gemini-4-neon"}
+    assert aliases["cloud:accounts/fireworks/models/kimi-k3"]["pi"] == {"id": "kimi-k3"}
+    assert "pi" not in aliases["cloud:gpt-6.2-sol"]
+    assert "pi" not in aliases["cloud:claude-opus-5-5"]
+    assert "pi" not in aliases["cloud:x-ai/grok-4.7"]
+    assert aliases["cloud:vendor/custom-bare"]["pi"] == {"id": "explicit-id"}
