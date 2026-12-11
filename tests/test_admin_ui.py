@@ -102,3 +102,16 @@ def test_catalog_changes_are_gated_to_write_mode():
         assert "data-mgmt" in indexed[id_]
     assert "Zero-retention routes only" in _ADMIN_HTML
     assert "Allow OpenRouter routes that keep prompts?" in _ADMIN_HTML
+
+
+def test_cost_limits_and_alerts_are_wired_and_gated():
+    indexed = {attrs["id"]: attrs for _, attrs in elements() if "id" in attrs}
+    for id_ in ("costLimitsTable", "costLimitFormset", "alertsTable"):
+        assert id_ in indexed
+    for id_ in ("addCostLimitBtn", "saveCostLimitBtn", "testAlertBtn"):
+        assert "data-mgmt" in indexed[id_]
+    assert indexed["costLimitFormset"]["class"] == "formset"
+    assert '"/admin/api/cost-limits"' in _ADMIN_HTML
+    assert '"/admin/api/alerts?limit=50"' in _ADMIN_HTML
+    lock_body = _ADMIN_HTML.split("function lock(")[1].split("async function unlock(")[0]
+    assert "resetCostLimit();" in lock_body

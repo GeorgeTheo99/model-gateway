@@ -4000,6 +4000,12 @@ _ADMIN_HTML = r"""
         background: var(--accent);
         border-radius: 2px;
       }
+      .share.warn > span {
+        background: var(--warn);
+      }
+      .share.bad > span {
+        background: var(--bad);
+      }
       th .sort {
         border: 0;
         background: none;
@@ -5130,6 +5136,181 @@ _ADMIN_HTML = r"""
                 <tbody></tbody>
               </table>
             </div>
+            <div class="sec-head">
+              <h2>Cost limits</h2>
+              <button class="btn secondary" data-mgmt data-add-cost-limit id="addCostLimitBtn">
+                Add policy
+              </button>
+            </div>
+            <p class="small">
+              Each policy tracks spend in its own billing window (independent of
+              the usage window above). Provider policies set to fallback route
+              bare model names to the fallback provider once reached.
+            </p>
+            <div id="costLimitsStatus" class="view-status" role="status"></div>
+            <div class="scroll">
+              <table id="costLimitsTable" class="inventory">
+                <thead>
+                  <tr>
+                    <th>Policy</th>
+                    <th>Scope</th>
+                    <th>Action</th>
+                    <th>Window</th>
+                    <th class="num">Spent / Limit</th>
+                    <th>Progress</th>
+                    <th data-mgmt>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="empty">
+                    <td colspan="7">Loading cost limits…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <details class="formset" id="costLimitFormset">
+              <summary id="costLimitFormTitle">Add or edit a cost-limit policy</summary>
+              <div class="formgrid">
+                <div class="field">
+                  <label for="clId">Policy ID</label
+                  ><input
+                    id="clId"
+                    placeholder="google-monthly-40"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><span class="hint"
+                    >Lowercase letters, digits, hyphens, underscores, or dots.</span
+                  >
+                </div>
+                <div class="field">
+                  <label for="clLabel">Label</label
+                  ><input
+                    id="clLabel"
+                    placeholder="Google $40/mo (fallback to OpenRouter)"
+                    autocomplete="off"
+                  /><span class="hint">Optional display name for this rule.</span>
+                </div>
+                <div class="field">
+                  <label for="clScopeType">Scope</label
+                  ><select id="clScopeType">
+                    <option value="provider">Single provider</option>
+                    <option value="providers">Provider list</option>
+                    <option value="account">Provider account</option>
+                    <option value="source">Caller source</option>
+                    <option value="global">Global (all providers)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="clScopeValue" id="clScopeValueLabel">Provider ID</label
+                  ><input
+                    id="clScopeValue"
+                    placeholder="google"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><span class="hint" id="clScopeValueHint"
+                    >Provider ID from Connections (e.g. <code>google</code>).</span
+                  >
+                </div>
+                <div class="field">
+                  <label for="clAction">When exceeded</label
+                  ><select id="clAction">
+                    <option value="block">Block requests</option>
+                    <option value="fallback">Fallback to another provider</option>
+                    <option value="alert">Soft alert only</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="clFallback">Fallback provider</label
+                  ><input
+                    id="clFallback"
+                    placeholder="openrouter"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><span class="hint"
+                    >Optional for single-provider fallback; leave blank for the
+                    next ranked provider.</span
+                  >
+                </div>
+                <div class="field">
+                  <label for="clWindow">Billing window</label
+                  ><select id="clWindow">
+                    <option value="calendar_month">Calendar month</option>
+                    <option value="calendar_day">Calendar day</option>
+                    <option value="calendar_week">Calendar week</option>
+                    <option value="rolling_hours">Rolling hours</option>
+                    <option value="rolling_days">Rolling days</option>
+                    <option value="interval">Fixed interval (days)</option>
+                    <option value="lifetime">Lifetime</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="clLimit">Limit (USD)</label
+                  ><input
+                    id="clLimit"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    placeholder="40.00"
+                    inputmode="decimal"
+                  />
+                </div>
+                <div class="field">
+                  <label for="clWindowParam" id="clWindowParamLabel">Reset day (1–28)</label
+                  ><input
+                    id="clWindowParam"
+                    placeholder="1"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><span class="hint" id="clWindowParamHint"
+                    >Day of month when the window resets (default 1).</span
+                  >
+                </div>
+                <div class="field">
+                  <label for="clTimezone">Timezone</label
+                  ><input
+                    id="clTimezone"
+                    placeholder="America/New_York"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><span class="hint">IANA timezone (optional; defaults to gateway local).</span>
+                </div>
+                <label class="check"
+                  ><input id="clEnabled" type="checkbox" checked /> Policy enabled</label
+                >
+              </div>
+              <div class="toolbar">
+                <button class="btn" id="saveCostLimitBtn" data-mgmt>Save policy</button
+                ><button class="btn secondary" data-cancel-cost-limit type="button">
+                  Cancel
+                </button>
+              </div>
+              <div id="clMsg" class="msg" role="status"></div>
+            </details>
+            <div class="sec-head">
+              <h2>Recent alerts</h2>
+              <button class="btn secondary" data-mgmt id="testAlertBtn">
+                Send test alert
+              </button>
+            </div>
+            <div id="alertsStatus" class="view-status" role="status"></div>
+            <div class="scroll">
+              <table id="alertsTable" class="inventory">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Severity</th>
+                    <th>Alert</th>
+                    <th>Status</th>
+                    <th data-mgmt>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="empty">
+                    <td colspan="5">Loading alerts…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </section>
           <section
             id="panel-consumers"
@@ -5800,6 +5981,8 @@ _ADMIN_HTML = r"""
           renderProfiles();
           renderBackups();
           renderCatalog();
+          renderCostLimits();
+          renderAlerts();
         }
         async function loadResource(key, path, label, statusId, gen) {
           setStatus(statusId, "Refreshing " + label.toLowerCase() + "…");
@@ -5894,6 +6077,20 @@ _ADMIN_HTML = r"""
                 gen,
               ),
               loadUsage(currentWindow, gen),
+              loadResource(
+                "costLimits",
+                "/admin/api/cost-limits",
+                "Cost limits",
+                "costLimitsStatus",
+                gen,
+              ),
+              loadResource(
+                "alerts",
+                "/admin/api/alerts?limit=50",
+                "Alerts",
+                "alertsStatus",
+                gen,
+              ),
               loadRuntime(gen),
               loadResource(
                 "consumers",
@@ -5961,6 +6158,7 @@ _ADMIN_HTML = r"""
           clearNewKey();
           resetConsumer();
           resetConsumerConfirm();
+          resetCostLimit();
           $("dash").classList.add("hidden");
           $("lockedView").classList.remove("hidden");
           $("lockBtn").classList.add("hidden");
@@ -7806,6 +8004,465 @@ _ADMIN_HTML = r"""
               .join("") ||
             '<tr class="empty"><td colspan="4">No requests in this window.</td></tr>';
         }
+        let editingCostLimitId = null;
+        let editingCostLimitOriginal = null;
+        function costLimitScopeHtml(p) {
+          const parts = [];
+          if (p.provider) parts.push("Provider: " + p.provider);
+          if (Array.isArray(p.providers) && p.providers.length)
+            parts.push("Providers: " + p.providers.join(", "));
+          if (p.account) parts.push("Account: " + p.account);
+          if (p.source) parts.push("Source: " + p.source);
+          if (!parts.length) parts.push("Global");
+          return parts.map((s) => pill("", s)).join(" ");
+        }
+        function costLimitActionHtml(p) {
+          if (p.on_exceeded === "fallback") {
+            const target = p.fallback_provider
+              ? "Fallback → " + p.fallback_provider
+              : "Fallback (next ranked)";
+            return pill(p.exceeded ? "warn" : "accent", target);
+          }
+          if (p.on_exceeded === "alert")
+            return pill(p.exceeded ? "warn" : "", "Soft alert");
+          return pill(p.exceeded ? "bad" : "", p.exceeded ? "Blocked" : "Block");
+        }
+        function costLimitWindowText(r) {
+          if (!r) return "—";
+          const w = r.window;
+          let label = w || "—";
+          if (w === "calendar_month")
+            label = "Monthly" + (r.reset_day && r.reset_day !== 1 ? " (day " + r.reset_day + ")" : "");
+          else if (w === "calendar_day") label = "Daily";
+          else if (w === "calendar_week")
+            label = "Weekly" + (r.week_start ? " (" + r.week_start + ")" : "");
+          else if (w === "rolling_hours") label = "Rolling " + (r.hours || "?") + "h";
+          else if (w === "rolling_days") label = "Rolling " + (r.days || "?") + "d";
+          else if (w === "interval") label = "Every " + (r.interval_days || "?") + "d";
+          else if (w === "lifetime") label = "Lifetime";
+          let reset = "";
+          if (r.resets_at) {
+            const d = new Date(r.resets_at * 1000);
+            reset =
+              "Resets " +
+              d.toLocaleDateString([], { month: "short", day: "numeric" });
+          }
+          return (
+            esc(label) +
+            (reset ? '<span class="small">' + esc(reset) + "</span>" : "")
+          );
+        }
+        function costLimitProgressHtml(r) {
+          if (!r) return '<span class="muted">—</span>';
+          const pct = Math.max(0, Number(r.percent_used || 0));
+          const width = Math.min(100, pct);
+          const cls = r.exceeded || pct >= 100 ? " bad" : pct >= 80 ? " warn" : "";
+          const note = r.exceeded
+            ? "Exceeded"
+            : cost(r.remaining_usd) + " left";
+          return (
+            '<span class="small">' +
+            pct.toFixed(pct >= 10 ? 0 : 1) +
+            "% · " +
+            esc(note) +
+            '</span><span class="share' +
+            cls +
+            '" aria-hidden="true"><span style="width:' +
+            width.toFixed(1) +
+            '%"></span></span>'
+          );
+        }
+        function renderCostLimits() {
+          const tbody = $("costLimitsTable").querySelector("tbody");
+          if (!cache.costLimits) return;
+          const items = cache.costLimits.cost_limits || [];
+          tbody.innerHTML =
+            items
+              .map((p) => {
+                const rules = p.rules || [];
+                const r = rules[0] || null;
+                const title = (r && r.label) || p.id;
+                const statusBadge = !p.enabled
+                  ? " " + pill("", "Disabled")
+                  : p.exceeded
+                    ? " " + pill(p.on_exceeded === "alert" ? "warn" : "bad", "Exceeded")
+                    : "";
+                const spentText = r
+                  ? cost(r.spent_usd) + " / " + cost(r.limit_usd)
+                  : "—";
+                const extraRules =
+                  rules.length > 1
+                    ? '<span class="small">+' + (rules.length - 1) + " more rule(s)</span>"
+                    : "";
+                return (
+                  "<tr><td><strong>" +
+                  esc(title) +
+                  "</strong>" +
+                  statusBadge +
+                  '<span class="small"><code>' +
+                  esc(p.id) +
+                  "</code></span>" +
+                  extraRules +
+                  '</td><td data-label="Scope">' +
+                  costLimitScopeHtml(p) +
+                  '</td><td data-label="Action">' +
+                  costLimitActionHtml(p) +
+                  '</td><td data-label="Window">' +
+                  costLimitWindowText(r) +
+                  '</td><td class="num" data-label="Spent / Limit">' +
+                  esc(spentText) +
+                  (r && r.requests != null
+                    ? '<span class="small">' + plural(r.requests, "req") + "</span>"
+                    : "") +
+                  '</td><td data-label="Progress">' +
+                  costLimitProgressHtml(r) +
+                  '</td><td data-mgmt><div class="actions">' +
+                  '<button class="btn secondary" data-edit-cost-limit="' +
+                  esc(p.id) +
+                  '">Edit</button>' +
+                  '<button class="btn secondary" data-delete-cost-limit="' +
+                  esc(p.id) +
+                  '">Delete</button>' +
+                  "</div></td></tr>"
+                );
+              })
+              .join("") ||
+            '<tr class="empty"><td colspan="7">No cost-limit policies configured.</td></tr>';
+        }
+        function syncCostLimitFormFields() {
+          const scope = $("clScopeType").value;
+          const scopeCfg = {
+            provider: ["Provider ID", "google", "Provider ID from Connections (e.g. google)."],
+            providers: ["Provider IDs", "google, openrouter", "Comma-separated provider IDs."],
+            account: ["Account name", "personal", "Matches providers.<id>.account (e.g. personal, gtlabs)."],
+            source: ["Caller source", "pi", "Consumer name, credential:<id>, or peer:<node>."],
+            global: ["Scope value", "Applies to all providers", "No target needed for a global policy."],
+          }[scope] || ["Target", "", ""];
+          $("clScopeValueLabel").textContent = scopeCfg[0];
+          $("clScopeValue").placeholder = scopeCfg[1];
+          $("clScopeValueHint").textContent = scopeCfg[2];
+          $("clScopeValue").disabled = scope === "global";
+          if (scope === "global") $("clScopeValue").value = "";
+
+          const allowFallback = scope === "provider";
+          const fallbackOpt = $("clAction").querySelector('option[value="fallback"]');
+          if (fallbackOpt) fallbackOpt.disabled = !allowFallback;
+          if (!allowFallback && $("clAction").value === "fallback")
+            $("clAction").value = "block";
+          const isFallback = $("clAction").value === "fallback" && allowFallback;
+          $("clFallback").disabled = !isFallback;
+          if (!isFallback) $("clFallback").value = "";
+
+          const win = $("clWindow").value;
+          const winCfg = {
+            calendar_month: ["Reset day (1–28)", "1", "Day of month when the window resets (default 1).", false],
+            calendar_day: ["Window parameter", "Not used", "Resets daily at midnight in the chosen timezone.", true],
+            calendar_week: ["Week start day", "monday", "Weekday name (default monday).", false],
+            rolling_hours: ["Hours", "24", "Rolling window size in hours (required).", false],
+            rolling_days: ["Days", "7", "Rolling window size in days (required).", false],
+            interval: ["Interval (days)", "14", "Number of days per interval (required).", false],
+            lifetime: ["Since (ISO date)", "", "Optional ISO date/timestamp start (blank = all time).", false],
+          }[win] || ["Window parameter", "", "", true];
+          $("clWindowParamLabel").textContent = winCfg[0];
+          $("clWindowParam").placeholder = winCfg[1];
+          $("clWindowParamHint").textContent = winCfg[2];
+          $("clWindowParam").disabled = winCfg[3];
+          if (winCfg[3]) $("clWindowParam").value = "";
+        }
+        function resetCostLimit() {
+          editingCostLimitId = null;
+          editingCostLimitOriginal = null;
+          $("costLimitFormTitle").textContent = "Add or edit a cost-limit policy";
+          $("clId").value = "";
+          $("clId").readOnly = false;
+          $("clLabel").value = "";
+          $("clScopeType").value = "provider";
+          $("clScopeValue").value = "";
+          $("clAction").value = "block";
+          $("clFallback").value = "";
+          $("clWindow").value = "calendar_month";
+          $("clLimit").value = "";
+          $("clWindowParam").value = "1";
+          $("clTimezone").value = "America/New_York";
+          $("clEnabled").checked = true;
+          syncCostLimitFormFields();
+          setMsg("clMsg", "", true);
+        }
+        function editCostLimit(id) {
+          const p = (cache.costLimits?.cost_limits || []).find((x) => x.id === id);
+          if (!p) return;
+          editingCostLimitId = id;
+          editingCostLimitOriginal = p;
+          const r = (p.rules || [])[0] || {};
+          $("costLimitFormTitle").textContent = "Edit policy: " + id;
+          $("clId").value = p.id;
+          $("clId").readOnly = true;
+          $("clLabel").value = r.label || "";
+          if (p.provider) {
+            $("clScopeType").value = "provider";
+            $("clScopeValue").value = p.provider;
+          } else if (Array.isArray(p.providers) && p.providers.length) {
+            $("clScopeType").value = "providers";
+            $("clScopeValue").value = p.providers.join(", ");
+          } else if (p.account) {
+            $("clScopeType").value = "account";
+            $("clScopeValue").value = p.account;
+          } else if (p.source) {
+            $("clScopeType").value = "source";
+            $("clScopeValue").value = p.source;
+          } else {
+            $("clScopeType").value = "global";
+            $("clScopeValue").value = "";
+          }
+          $("clAction").value = p.on_exceeded || "block";
+          $("clFallback").value = p.fallback_provider || "";
+          $("clWindow").value = r.window || "calendar_month";
+          $("clLimit").value = r.limit_usd != null ? String(r.limit_usd) : "";
+          syncCostLimitFormFields();
+          const w = $("clWindow").value;
+          if (w === "calendar_month")
+            $("clWindowParam").value = r.reset_day != null ? String(r.reset_day) : "1";
+          else if (w === "calendar_week")
+            $("clWindowParam").value = r.week_start || "monday";
+          else if (w === "rolling_hours")
+            $("clWindowParam").value = r.hours != null ? String(r.hours) : "";
+          else if (w === "rolling_days")
+            $("clWindowParam").value = r.days != null ? String(r.days) : "";
+          else if (w === "interval")
+            $("clWindowParam").value = r.interval_days != null ? String(r.interval_days) : "";
+          else if (w === "lifetime")
+            $("clWindowParam").value = r.since || "";
+          $("clTimezone").value = r.timezone || "";
+          $("clEnabled").checked = p.enabled !== false;
+          setMsg("clMsg", "", true);
+          $("costLimitFormset").open = true;
+          $("costLimitFormset").scrollIntoView({ block: "start" });
+          $("clLimit").focus();
+        }
+        async function saveCostLimit() {
+          return mutation("saveCostLimitBtn", "clMsg", async () => {
+            const id = $("clId").value.trim();
+            if (!id) throw new Error("Enter a policy ID.");
+            const limitUsd = Number($("clLimit").value);
+            if (!Number.isFinite(limitUsd) || limitUsd <= 0)
+              throw new Error("Enter a positive USD limit.");
+            const scope = $("clScopeType").value;
+            const scopeVal = $("clScopeValue").value.trim();
+            const payload = {
+              enabled: $("clEnabled").checked,
+              on_exceeded: $("clAction").value,
+            };
+            if (scope === "provider") {
+              if (!scopeVal) throw new Error("Enter a provider ID.");
+              payload.provider = scopeVal;
+              if (
+                editingCostLimitOriginal &&
+                editingCostLimitOriginal.provider === scopeVal &&
+                editingCostLimitOriginal.source
+              ) {
+                payload.source = editingCostLimitOriginal.source;
+              }
+            } else if (scope === "providers") {
+              const list = scopeVal
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              if (!list.length) throw new Error("Enter at least one provider ID.");
+              payload.providers = list;
+            } else if (scope === "account") {
+              if (!scopeVal) throw new Error("Enter an account name.");
+              payload.account = scopeVal;
+            } else if (scope === "source") {
+              if (!scopeVal) throw new Error("Enter a caller source.");
+              payload.source = scopeVal;
+            }
+            const fb = $("clFallback").value.trim();
+            if (payload.on_exceeded === "fallback" && fb)
+              payload.fallback_provider = fb;
+
+            const win = $("clWindow").value;
+            const rule = { window: win, limit_usd: limitUsd };
+            const label = $("clLabel").value.trim();
+            if (label) rule.label = label;
+            const tz = $("clTimezone").value.trim();
+            if (tz) rule.timezone = tz;
+            const param = $("clWindowParam").value.trim();
+            if (win === "calendar_month" && param) {
+              const d = Number(param);
+              if (!Number.isInteger(d) || d < 1 || d > 28)
+                throw new Error("Reset day must be an integer from 1 to 28.");
+              rule.reset_day = d;
+            } else if (win === "calendar_week" && param) {
+              rule.week_start = param.toLowerCase();
+            } else if (win === "rolling_hours") {
+              const h = Number(param);
+              if (!Number.isFinite(h) || h <= 0)
+                throw new Error("Enter a positive number of hours.");
+              rule.hours = h;
+            } else if (win === "rolling_days") {
+              const d = Number(param);
+              if (!Number.isFinite(d) || d <= 0)
+                throw new Error("Enter a positive number of days.");
+              rule.days = d;
+            } else if (win === "interval") {
+              const d = Number(param);
+              if (!Number.isInteger(d) || d < 1)
+                throw new Error("Enter an integer interval in days (>= 1).");
+              rule.interval_days = d;
+              const origR = (editingCostLimitOriginal?.rules || [])[0];
+              if (origR && origR.anchor_date) rule.anchor_date = origR.anchor_date;
+            } else if (win === "lifetime" && param) {
+              rule.since = param;
+            }
+
+            const extraRules = (editingCostLimitOriginal?.rules || [])
+              .slice(1)
+              .map((er) => {
+                const kept = { window: er.window, limit_usd: er.limit_usd };
+                for (const k of [
+                  "label",
+                  "timezone",
+                  "hours",
+                  "days",
+                  "week_start",
+                  "reset_day",
+                  "interval_days",
+                  "anchor_date",
+                  "since",
+                ]) {
+                  if (er[k] != null) kept[k] = er[k];
+                }
+                return kept;
+              });
+            payload.rules = [rule, ...extraRules];
+
+            await request(
+              "/admin/api/cost-limits/" + encodeURIComponent(id),
+              "PUT",
+              payload,
+            );
+            resetCostLimit();
+            $("costLimitFormset").open = false;
+            toast("Saved cost-limit policy " + id + ".");
+            await refresh();
+          });
+        }
+        async function deleteCostLimit(id) {
+          if (mutationBusy) {
+            toast("Wait for the current operation to finish.");
+            return;
+          }
+          if (!confirm("Delete cost-limit policy " + id + "?")) return;
+          mutationBusy = true;
+          try {
+            await request(
+              "/admin/api/cost-limits/" + encodeURIComponent(id),
+              "DELETE",
+            );
+            if (editingCostLimitId === id) {
+              resetCostLimit();
+              $("costLimitFormset").open = false;
+            }
+            toast("Deleted cost-limit policy " + id + ".");
+            await refresh();
+          } catch (e) {
+            if (e instanceof AuthError) {
+              lock(e.message);
+              return;
+            }
+            toast("Could not delete policy: " + e.message);
+          } finally {
+            mutationBusy = false;
+          }
+        }
+        function renderAlerts() {
+          const tbody = $("alertsTable").querySelector("tbody");
+          if (!cache.alerts) return;
+          const items = cache.alerts.alerts || [];
+          tbody.innerHTML =
+            items
+              .map((ev) => {
+                const sev = String(ev.severity || ev.data?.severity || "info").toLowerCase();
+                const sevCls =
+                  sev === "error" || sev === "critical"
+                    ? "bad"
+                    : sev === "warning" || sev === "warn"
+                      ? "warn"
+                      : "accent";
+                const title = ev.title || ev.data?.title || ev.type || "Alert";
+                const msg = ev.description || ev.data?.message || "";
+                const tsEpoch = ev.time ? Date.parse(ev.time) / 1000 : null;
+                const timeStr = tsEpoch && Number.isFinite(tsEpoch) ? ago(tsEpoch) : text(ev.time);
+                const acked = ev.acknowledged_at != null;
+                return (
+                  "<tr><td title=\"" +
+                  esc(ev.time || "") +
+                  '">' +
+                  esc(timeStr) +
+                  '</td><td data-label="Severity">' +
+                  pill(sevCls, sev) +
+                  '</td><td data-label="Alert"><strong>' +
+                  esc(title) +
+                  "</strong>" +
+                  (msg ? '<span class="small">' + esc(msg) + "</span>" : "") +
+                  (ev.subject
+                    ? '<span class="small"><code>' + esc(ev.subject) + "</code></span>"
+                    : "") +
+                  '</td><td data-label="Status">' +
+                  pill(acked ? "ok" : "warn", acked ? "Acknowledged" : "Active") +
+                  '</td><td data-mgmt>' +
+                  (acked
+                    ? '<span class="muted">—</span>'
+                    : '<button class="btn secondary" data-ack-alert="' +
+                      esc(ev.id) +
+                      '">Acknowledge</button>') +
+                  "</td></tr>"
+                );
+              })
+              .join("") ||
+            '<tr class="empty"><td colspan="5">No alerts recorded.</td></tr>';
+        }
+        async function ackAlert(id) {
+          if (mutationBusy) return;
+          mutationBusy = true;
+          try {
+            await request(
+              "/admin/api/alerts/" +
+                id.split("/").map(encodeURIComponent).join("/") +
+                "/ack",
+              "POST",
+            );
+            toast("Alert acknowledged.");
+            await refresh();
+          } catch (e) {
+            if (e instanceof AuthError) {
+              lock(e.message);
+              return;
+            }
+            toast("Could not acknowledge alert: " + e.message);
+          } finally {
+            mutationBusy = false;
+          }
+        }
+        async function sendTestAlert() {
+          if (mutationBusy) return;
+          mutationBusy = true;
+          $("testAlertBtn").disabled = true;
+          try {
+            await request("/admin/api/alerts/test", "POST", {});
+            toast("Test alert sent.");
+            await refresh();
+          } catch (e) {
+            if (e instanceof AuthError) {
+              lock(e.message);
+              return;
+            }
+            toast("Could not send test alert: " + e.message);
+          } finally {
+            mutationBusy = false;
+            $("testAlertBtn").disabled = false;
+          }
+        }
         function openDrawer(kind, name) {
           detailKind = kind;
           detailName = name;
@@ -8863,6 +9520,32 @@ _ADMIN_HTML = r"""
             $("modelFormset").open = false;
             return;
           }
+          if (b.hasAttribute("data-add-cost-limit")) {
+            if (mutationBusy) return;
+            resetCostLimit();
+            $("costLimitFormset").open = true;
+            $("costLimitFormset").scrollIntoView({ block: "start" });
+            $("clId").focus();
+            return;
+          }
+          if (b.hasAttribute("data-cancel-cost-limit")) {
+            resetCostLimit();
+            $("costLimitFormset").open = false;
+            return;
+          }
+          if (b.dataset.editCostLimit) {
+            if (mutationBusy) return;
+            editCostLimit(b.dataset.editCostLimit);
+            return;
+          }
+          if (b.dataset.deleteCostLimit) {
+            deleteCostLimit(b.dataset.deleteCostLimit);
+            return;
+          }
+          if (b.dataset.ackAlert) {
+            ackAlert(b.dataset.ackAlert);
+            return;
+          }
           if (b.dataset.registerDiscovered) {
             const p = $("pId").value;
             resetModel();
@@ -8923,6 +9606,9 @@ _ADMIN_HTML = r"""
           ["modelSort", "change", renderModels],
           ["usageFilter", "input", renderUsage],
           ["chartModel", "change", renderUsage],
+          ["clScopeType", "change", syncCostLimitFormFields],
+          ["clAction", "change", syncCostLimitFormFields],
+          ["clWindow", "change", syncCostLimitFormFields],
           [
             "requestLimit",
             "change",
@@ -8953,6 +9639,8 @@ _ADMIN_HTML = r"""
           ["deleteModelBtn", deleteModel],
           ["saveConsumerBtn", saveConsumer],
           ["confirmConsumerBtn", confirmConsumer],
+          ["saveCostLimitBtn", saveCostLimit],
+          ["testAlertBtn", sendTestAlert],
           ["copyNewKeyBtn", () => copy($("newKeyValue").value)],
           ["dismissNewKeyBtn", clearNewKey],
           ["downloadBundleBtn", downloadBundle],
@@ -9044,6 +9732,7 @@ _ADMIN_HTML = r"""
         resetProvider();
         resetModel();
         resetConsumer();
+        resetCostLimit();
         showTab(location.hash.slice(1).split("/")[0] || "overview", {
           skipHash: true,
         });

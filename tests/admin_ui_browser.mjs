@@ -316,6 +316,47 @@ function fixture() {
       downloadable: true,
       credential_urls: [],
     },
+    costLimits: [
+      {
+        id: "google-monthly-40",
+        enabled: true,
+        provider: "google",
+        account: null,
+        source: null,
+        on_exceeded: "fallback",
+        fallback_provider: "openrouter",
+        exceeded: false,
+        rules: [
+          {
+            window: "calendar_month",
+            limit_usd: 40,
+            spent_usd: 0.48,
+            remaining_usd: 39.52,
+            percent_used: 1.2,
+            requests: 17,
+            unpriced_requests: 0,
+            exceeded: false,
+            resets_at: now + 20 * 86400,
+            label: "Google $40/mo (fallback to OpenRouter)",
+            reset_day: 1,
+            timezone: "America/New_York",
+          },
+        ],
+      },
+    ],
+    alerts: [
+      {
+        specversion: "1.0",
+        id: "test-alert-1",
+        type: "com.model-gateway.alert.test",
+        subject: "test",
+        time: new Date(now * 1000).toISOString(),
+        severity: "info",
+        title: "Model Gateway: Test Alert",
+        description: "Test alert from fixture.",
+        acknowledged_at: null,
+      },
+    ],
   };
 }
 function consumer(id, name, permissions, extra = {}) {
@@ -557,6 +598,53 @@ const server = createServer(async (req, res) => {
       respond(200, { name: pathname.split("/").at(-1), reloaded: true });
       return;
     }
+    if (pathname.startsWith("/admin/api/cost-limits/")) {
+      const id = decodeURIComponent(pathname.slice("/admin/api/cost-limits/".length));
+      if (req.method === "DELETE") {
+        state.costLimits = state.costLimits.filter((c) => c.id !== id);
+        respond(200, { deleted: id, reloaded: true });
+        return;
+      }
+      const r0 = (body.rules || [])[0] || { window: "calendar_month", limit_usd: 100 };
+      const saved = {
+        id,
+        enabled: body.enabled !== false,
+        provider: body.provider || null,
+        providers: body.providers || null,
+        account: body.account || null,
+        source: body.source || null,
+        on_exceeded: body.on_exceeded || "block",
+        fallback_provider: body.fallback_provider || null,
+        exceeded: false,
+        rules: [{ ...r0, spent_usd: 0, remaining_usd: r0.limit_usd, percent_used: 0, requests: 0, unpriced_requests: 0, exceeded: false }],
+      };
+      state.costLimits = state.costLimits.filter((c) => c.id !== id).concat([saved]);
+      respond(200, { cost_limit: saved, reloaded: true });
+      return;
+    }
+    if (pathname === "/admin/api/alerts/test") {
+      state.alerts.unshift({
+        specversion: "1.0",
+        id: "test-alert-" + (state.alerts.length + 1),
+        type: "com.model-gateway.alert.test",
+        subject: "test",
+        time: new Date().toISOString(),
+        severity: "info",
+        title: "Model Gateway: Test Alert",
+        description: "Test alert sent.",
+        acknowledged_at: null,
+      });
+      respond(200, { sent: true });
+      return;
+    }
+    const ackMatch = pathname.match(/^\/admin\/api\/alerts\/(.+)\/ack$/);
+    if (ackMatch) {
+      const id = decodeURIComponent(ackMatch[1]);
+      const item = state.alerts.find((a) => a.id === id);
+      if (item) item.acknowledged_at = now;
+      respond(200, { acknowledged: id });
+      return;
+    }
     if (pathname === "/admin/api/consumers") {
       const id = body.consumer + "-" + body.role;
       if (state.consumers.some((c) => c.id === id)) {
@@ -638,6 +726,14 @@ const server = createServer(async (req, res) => {
   }
   if (pathname === "/admin/api/usage") {
     respond(200, usage());
+    return;
+  }
+  if (pathname === "/admin/api/cost-limits") {
+    respond(200, { cost_limits: state.costLimits });
+    return;
+  }
+  if (pathname === "/admin/api/alerts") {
+    respond(200, { alerts: state.alerts });
     return;
   }
   if (pathname === "/admin/api/runtime") {
@@ -1177,6 +1273,30 @@ if (process.argv.includes("--serve")) {
       body: { approve: false },
     });
     state.directory = fixture().directory;
+    await refresh();
+    await nav("usage");
+    assert(
+      (await page.locator("#costLimitsTable").textContent()).includes("google-monthly-40"),
+    );
+    assert(
+      (await page.locator("#costLimitsTable").textContent()).includes("Fallback → openrouter"),
+    );
+    await click('[data-edit-cost-limit="google-monthly-40"]');
+    await page.fill("#clLimit", "50");
+    await click("#saveCostLimitBtn");
+    await page.waitForFunction(() =>
+      document.getElementById("costLimitsTable").textContent.includes("$50.00"),
+    );
+    assert.equal(writes.at(-1).path, "/admin/api/cost-limits/google-monthly-40");
+    assert.equal(writes.at(-1).method, "PUT");
+    assert.equal(writes.at(-1).body.rules[0].limit_usd, 50);
+    await click('[data-ack-alert="test-alert-1"]');
+    await page.waitForFunction(() =>
+      document.getElementById("alertsTable").textContent.includes("Acknowledged"),
+    );
+    assert.equal(writes.at(-1).path, "/admin/api/alerts/test-alert-1/ack");
+    state.costLimits = fixture().costLimits;
+    state.alerts = fixture().alerts;
     await refresh();
     await nav("consumers");
     await click('[data-rotate-consumer="myai-runtime"]');
