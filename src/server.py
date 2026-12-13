@@ -3881,7 +3881,12 @@ async def _handle_responses_plan(body: dict, info, model: str, request: Request,
     """Serve a Responses client on the owner's ChatGPT plan: the same API under its preview
     rules (src/chatgpt_responses.py), with the plan's tool namespace removed from the output."""
     if not info.api_key:
-        return _error_openai(401, "authentication_error", "The ChatGPT plan is signed out: sign in again in the gateway's settings")
+        return _error_openai(
+            401,
+            "authentication_error",
+            "The ChatGPT plan is signed out: run `model-gateway chatgpt login` "
+            "(or Myai → Settings → Models → Sign in with ChatGPT)",
+        )
     _apply_gateway_reasoning(body, info, target_api="responses", request=request)
     try:
         upstream = chatgpt_responses.responses_to_plan_request(body, info.provider_model_id)
@@ -3947,8 +3952,17 @@ async def _handle_chat_responses(body: dict, info, model: str, request: Request,
     label = "the ChatGPT plan" if plan else "OpenAI"
     if not info.api_key:
         if plan:
-            return _error_openai(401, "authentication_error", "The ChatGPT plan is signed out: sign in again in the gateway's settings")
-        return _error_openai(401, "authentication_error", "No API key is set for OpenAI")
+            return _error_openai(
+                401,
+                "authentication_error",
+                "The ChatGPT plan is signed out: run `model-gateway chatgpt login` "
+                "(or Myai → Settings → Models → Sign in with ChatGPT)",
+            )
+        return _error_openai(
+            401,
+            "authentication_error",
+            "No API key is set for OpenAI: run `model-gateway admin` → Connections → openai",
+        )
     thinking_enabled = _apply_gateway_reasoning(body, info, target_api="responses", request=request)
     try:
         upstream = chatgpt_responses.chat_to_responses_request(body, info.provider_model_id, body.get("reasoning"))

@@ -586,3 +586,42 @@ def test_install_still_rejects_an_empty_catalog_without_the_marker(tmp_path: Pat
     assert result.returncode == 1
     assert "invalid machine-local model catalog" in result.stderr
 
+
+def test_chatgpt_cli_help_and_status(tmp_path: Path) -> None:
+    import http.server
+    import json
+    import threading
+
+    help_res = subprocess.run([str(SCRIPT), "chatgpt", "--help"], check=True, capture_output=True, text=True)
+    assert "model-gateway chatgpt login" in help_res.stdout
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/admin/api/chatgpt" and self.headers.get("Authorization") == "Bearer test-admin-key":
+                payload = json.dumps({"signed_in": False, "reauth_reason": "token_expired"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(os.environ)
+        env["HOME"] = str(tmp_path)
+        env["MODEL_GATEWAY_PORT"] = str(server.server_port)
+        env["MODEL_GATEWAY_ADMIN_KEY"] = "test-admin-key"
+        status_res = subprocess.run([str(SCRIPT), "chatgpt", "status"], check=True, capture_output=True, text=True, env=env)
+        assert "signed out (token_expired)" in status_res.stdout
+        assert "model-gateway chatgpt login" in status_res.stdout
+    finally:
+        server.shutdown()
+        server.server_close()
+

@@ -544,6 +544,31 @@ def test_upstream_error_openai_529_overloaded():
     assert json.loads(out.body)["error"]["type"] == "overloaded_error"
 
 
+def test_upstream_error_401_appends_reauth_hint():
+    chatgpt_body = {"error": {"code": "token_expired", "message": "Provided authentication token is expired."}}
+    chatgpt_resp = _mk_resp(401, json_body=chatgpt_body)
+    chatgpt_out = errors.upstream_error_openai(chatgpt_resp, json.dumps(chatgpt_body), "ChatGPT")
+    assert chatgpt_out.status_code == 401
+    chatgpt_err = json.loads(chatgpt_out.body)["error"]
+    assert chatgpt_err["type"] == "authentication_error"
+    assert chatgpt_err["code"] == "token_expired"
+    assert "model-gateway chatgpt login" in chatgpt_err["message"]
+
+    openai_body = {"error": {"type": "invalid_api_key", "message": "Incorrect API key"}}
+    openai_resp = _mk_resp(401, json_body=openai_body)
+    openai_out = errors.upstream_error_openai(openai_resp, json.dumps(openai_body), "OpenAI")
+    assert openai_out.status_code == 401
+    openai_err = json.loads(openai_out.body)["error"]
+    assert openai_err["type"] == "invalid_api_key"
+    assert "model-gateway admin" in openai_err["message"]
+
+    anthropic_body = {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
+    anthropic_resp = _mk_resp(401, json_body=anthropic_body)
+    anthropic_out = errors.upstream_error(anthropic_resp, json.dumps(anthropic_body), "Anthropic")
+    assert anthropic_out.status_code == 401
+    assert "model-gateway admin" in json.loads(anthropic_out.body)["error"]["message"]
+
+
 # ── (g) circuit breaker ──────────────────────────────────────────────────────
 
 

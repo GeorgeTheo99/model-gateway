@@ -127,6 +127,24 @@ def _anthropic_error(status: int, error_type: str, message: str) -> JSONResponse
     )
 
 
+def _append_auth_remediation(status_code: int, message: str, provider_label: str) -> str:
+    if status_code != 401:
+        return message
+    if "model-gateway " in message:
+        return message
+    if provider_label.strip().lower() == "chatgpt":
+        hint = (
+            "Re-authenticate with: model-gateway chatgpt login "
+            "(or Myai → Settings → Models → Sign in with ChatGPT)."
+        )
+    else:
+        label = provider_label.strip() or "Provider"
+        hint = f"Update the {label} key in Model Gateway: run `model-gateway admin` → Connections."
+    base = message.rstrip()
+    sep = " " if base.endswith((".", "!", "?")) else ". "
+    return f"{base}{sep}{hint}" if base else hint
+
+
 def upstream_error(resp: httpx.Response, body_text: str, provider_label: str = "Provider") -> JSONResponse:
     """Anthropic-envelope error response for a failed upstream request."""
     message = _extract_upstream_error_message(resp, body_text)
@@ -142,6 +160,10 @@ def upstream_error(resp: httpx.Response, body_text: str, provider_label: str = "
         )
 
     upstream_type, _ = _extract_upstream_error_type(resp)
+
+    if resp.status_code == 401:
+        message = _append_auth_remediation(resp.status_code, message, provider_label)
+        return _anthropic_error(401, upstream_type or "authentication_error", message)
 
     if resp.status_code == 429:
         retry_after = resp.headers.get("retry-after")
@@ -188,6 +210,10 @@ def upstream_error_openai(resp: httpx.Response, body_text: str, provider_label: 
         if upstream_code:
             err["code"] = upstream_code
         return JSONResponse(status_code=status, content={"error": err})
+
+    if resp.status_code == 401:
+        message = _append_auth_remediation(resp.status_code, message, provider_label)
+        return _openai_error(401, upstream_type or "authentication_error", message)
 
     if resp.status_code == 429:
         retry_after = resp.headers.get("retry-after")

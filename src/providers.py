@@ -1045,7 +1045,10 @@ def _availability_for_entry(model_id: str, entry: dict | None) -> dict:
             "reason": "chatgpt_signed_out",
             "model": name,
             "provider": provider,
-            "message": "Sign in with ChatGPT to use this model on your ChatGPT plan",
+            "message": (
+                "Sign in with ChatGPT to use this model on your ChatGPT plan "
+                "(run `model-gateway chatgpt login` or open Myai → Settings → Models)"
+            ),
         }
     missing = []
     if not provider_config.get("base_url"):
