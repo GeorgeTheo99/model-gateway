@@ -1490,13 +1490,14 @@ async def _add_databricks_model(principal, model: str):
 
     if not databricks_models.workspaces(providers._load_config()):
         return _onboarding_refusal(409, "provider_not_ready", "Connect a Databricks workspace first")
+    # The listing itself may make this model a maintained directory route.
+    result = await _discover_databricks(stale_only=False)
     mapped, _, _ = await run_in_threadpool(_directory_mapped)
     offered = _maintained(mapped, {"provider": databricks_models.PROVIDER, "provider_model_id": model})
     if offered is not None:
         return _onboarding_refusal(409, "in_directory", f"The catalog offers this model as {offered}: turn that on instead")
     if set(databricks_models.twins(model)) & await run_in_threadpool(_registered_ids):
         return _onboarding_refusal(409, "already_added", "This model is already in the catalog")
-    result = await _discover_databricks(stale_only=False)
     config = providers._load_config()
     row = {**directory.owner_row(databricks_models.PROVIDER, model, directory.load_corrections()),
            "pool": databricks_models.AUTO_POOL, "name": model}
@@ -1639,7 +1640,11 @@ def _directory_mapped() -> tuple[list, dict | None, str]:
     snapshot, origin = directory.load_snapshot()
     if snapshot is None:
         return [], None, origin
-    return directory.map_snapshot(snapshot, directory.load_corrections()), snapshot, origin
+    from src import providers
+
+    mapped = directory.map_snapshot(snapshot, directory.load_corrections(), config=providers._load_config(),
+                                    coverage=databricks_models.load_coverage())
+    return mapped, snapshot, origin
 
 
 def _loaded_routes() -> set[tuple[str, str]]:
@@ -1790,7 +1795,12 @@ def _sync_directory() -> dict:
     path = directory.snapshot_path()
     with config_write_lock(config_io.CONFIG_PATH):
         previous = path.read_bytes() if path.exists() else None
-        protect = {(str(entry["provider"]), str(entry["provider_model_id"])) for entry in _directory_entries()}
+        # A Databricks fallback takes its metadata from the lab's entry, not a snapshot row of its own.
+        protect = set()
+        for entry in _directory_entries():
+            source = entry["origin"].get("lab_metadata")
+            provider, model_id = source.split("/", 1) if source else (entry["provider"], entry["provider_model_id"])
+            protect.add((provider, model_id))
         state = directory.sync(protect=protect)
         if not state.get("changed"):
             return state
