@@ -73,6 +73,9 @@ translation between them.
   through audio profiles ([docs](docs/deployment.md#speech-to-text-and-text-to-speech)).
 - **ChatGPT plan** — Sign in with ChatGPT serves GPT models on the owner's
   plan allowance, limited to the owner's consumers ([docs](docs/chatgpt-plan.md)).
+- **[App defaults](docs/adr/0005-models-dev-directory.md#app-defaults)** — approve or roll back
+  recommendations once for apps using this gateway. Cloud Best can follow tested
+  ChatGPT Sol releases automatically without changing explicit model selections.
 - **Consumer profiles** — authenticated, namespace-scoped, immutable routing
   snapshots with enforced gateway-local or gateway-managed cloud execution.
   Consumer repositories own text/vision route and default policy; the gateway

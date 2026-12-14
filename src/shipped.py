@@ -56,7 +56,7 @@ def settings(config: dict) -> tuple[str | frozenset[str], frozenset[str], frozen
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError("config catalog must be an object")
-    unknown = set(raw) - {"shipped", "hidden", "pinned", "provider_preference", "directory", "provider_policy"}
+    unknown = set(raw) - {"shipped", "hidden", "pinned", "provider_preference", "directory", "provider_policy", "recommendations"}
     if unknown:
         raise ValueError("config catalog has unknown field(s): " + ", ".join(sorted(unknown)))
     selection = raw.get("shipped", "all")
@@ -67,8 +67,9 @@ def settings(config: dict) -> tuple[str | frozenset[str], frozenset[str], frozen
     elif selection not in ("all", "none"):
         raise ValueError("config catalog.shipped must be all, none, or a list")
     _names(raw, "provider_preference")
-    from src import directory
+    from src import directory, recommendations
 
+    recommendations.settings(config)
     directory.settings(config)
     directory.provider_policy(config)
     return selection, _names(raw, "hidden"), _names(raw, "pinned")

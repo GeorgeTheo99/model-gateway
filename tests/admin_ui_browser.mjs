@@ -261,6 +261,13 @@ function fixture() {
       other: { count: 3, newest: now - 86400 * 30 },
     },
     directory: {
+      recommendations: {
+        active: { "cloud.chatgpt": "gpt-6.2-sol-chatgpt", "open.text": "glm-5.3-fw" },
+        choices: { "open.text": { model: "glm-5.3-fw", provider: "fireworks" } },
+        options: { "cloud.chatgpt": ["gpt-6.2-sol-chatgpt"], "open.text": ["glm-5.3-fw", "glm-5.4-or"],
+          "cloud.openrouter": ["glm-5.4-or"] },
+        routes: { "glm-5.4-or": { provider: "openrouter", pricing: { input: 1, output: 4 }, zdr: true } },
+      },
       settings: { sync: "daily", lines: {}, models: [] },
       ranking: ["anthropic", "openai", "openrouter"],
       default_ranking: ["anthropic", "openai", "openrouter"],
@@ -550,6 +557,15 @@ const server = createServer(async (req, res) => {
         issues: [],
         clashes: [],
       });
+      return;
+    }
+    if (pathname === "/admin/api/recommendations") {
+      const r = state.directory.recommendations;
+      for (const [slot, change] of Object.entries(body)) {
+        r.choices[slot] = { model: change.model, previous: r.active[slot] };
+        r.active[slot] = change.model;
+      }
+      respond(200, body);
       return;
     }
     if (pathname === "/admin/api/directory/settings") {
@@ -1240,6 +1256,20 @@ if (process.argv.includes("--serve")) {
       await page.locator("#catalogReview").innerText(),
       /Price moved by more than half[\s\S]*\$2 in \/ \$10 out → \$20 in \/ \$100 out[\s\S]*claude-fable-5.2-or[\s\S]*Test failed/,
     );
+    assert.match(await page.locator("#recCurrent").innerText(), /gpt-6.2-sol-chatgpt · automatic/);
+    await page.selectOption("#recSlot", "open.text");
+    await page.selectOption("#recModel", "glm-5.4-or");
+    assert.match(await page.locator("#recFacts").innerText(), /openrouter.*zero retention/);
+    page.once("dialog", (d) => d.accept());
+    await page.check('#recAlso input[value="cloud.openrouter"]');
+    await click("#recApply");
+    await page.waitForFunction(() => document.querySelector("#recCurrent").textContent === "glm-5.4-or");
+    assert.deepEqual(writes.at(-1), { path: "/admin/api/recommendations", method: "POST",
+      body: { "open.text": { model: "glm-5.4-or", expected: "glm-5.3-fw" },
+        "cloud.openrouter": { model: "glm-5.4-or", expected: null } } });
+    page.once("dialog", (d) => d.accept());
+    await click("#recBack");
+    await page.waitForFunction(() => document.querySelector("#recCurrent").textContent === "glm-5.3-fw");
     assert.equal(await page.locator("#catalogProviders tbody tr").count(), 3);
     assert.equal(await page.locator("#catalogLines tbody tr").count(), 1);
     await page.selectOption("#lineShow", "");

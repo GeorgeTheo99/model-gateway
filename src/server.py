@@ -45,7 +45,7 @@ from src.responses import chat_to_responses, responses_result_events, responses_
 from src.signature_cache import store_from_extra_content
 from src.streaming import _flatten_list_content, translate_stream
 from src.translator import anthropic_to_openai, anthropic_to_openai_chat, openai_chat_to_anthropic, openai_to_anthropic
-from src import alerts, audio, catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers
+from src import alerts, audio, catalog, chatgpt_auth, chatgpt_responses, config_io, cost_limits, custom_providers, signature_cache, discovery, federation, inflight, ledger, local_runtime, media, profiles, providers, reasoning_tiers, recommendations
 from src.usage import (
     anthropic_usage_to_openai_chat as convert_anthropic_usage_to_openai_chat,
     anthropic_usage_to_responses,
@@ -2581,7 +2581,7 @@ def _nonnegative_catalog_int(value: object) -> int:
 
 # Optional row fields a client asks for with ``?include=``; older clients keep exact rows.
 CANONICAL_OPTIONAL_FIELDS = ("display_name", "zero_data_retention", "family", "base_model", "local_install",
-                             "modality", "thinking_tiers")
+                             "modality", "thinking_tiers", "recommendations")
 
 
 def _canonical_includes(request: Request) -> frozenset[str]:
@@ -3088,7 +3088,22 @@ async def list_canonical_models(request: Request):
     rows = _canonical_model_rows(inventory, include)
     _label_by_serving_route(rows, request)
     auto_models, model_presets = _canonical_cloud_policy(inventory, rows)
+    extra = {}
+    if "recommendations" in include:
+        # Filter after caller-specific route labelling. Never substitute another provider
+        # (including a paid key for the plan), or advertise an ungranted recommendation.
+        from src import directory
+
+        options = recommendations.candidates(inventory, await run_in_threadpool(directory.load_state))
+        active = recommendations.resolve(providers._load_config(), options)
+        owners = {row["id"]: row["owned_by"] for row in rows if row["available"]}
+        extra["recommendations"] = {
+            slot: name for slot, name in active.items()
+            if name in owners and owners[name] == catalog.canonical_provider(options[slot][name]["provider"])
+            and _provider_permitted(request, owners[name]) and _direct_model_permitted(request, name)
+        }
     return {
+        **extra,
         "object": "list",
         "data": rows,
         "auto_models": auto_models,

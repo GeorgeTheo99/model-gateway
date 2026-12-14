@@ -893,6 +893,10 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
     if snapshot is None:
         return DirectoryLayer()
     corrections = corrections or load_corrections()
+    from src import recommendations
+
+    state = load_state(config_path)
+    keep = keep | recommendations.keep(config, state)
     owner = settings(config)
     policy = provider_policy(config)
     mapped = map_snapshot(snapshot, corrections)
@@ -904,6 +908,15 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
     serving = ready_providers(config, corrections, ready)
     order = ranking(config, corrections)
     turned_on = set(owner["models"])
+    # A paid API can be a release ahead of the plan. Keep the plan's latest
+    # usable Sol independently of the global line winner, unless unfollowed.
+    if "openai/gpt sol" in followed:
+        plan_models = ((snapshot.get("providers") or {}).get(PLAN_PROVIDER) or {}).get("models") or {}
+        sol = [m.row["name"] for m in mapped if m.provider == "chatgpt" and m.primary and m.followable
+               and m.line == "openai/gpt sol" and m.row.get("vision") and recommendations.sol_version(m.row["name"])
+               and (plan_models.get(m.model_id) or {}).get("tool_call") is True]
+        if sol:
+            turned_on.add(max(sol, key=recommendations.sol_version))
 
     def rank(item: Mapped) -> tuple:
         return (order.index(item.provider) if item.provider in order else len(order), item.row["name"])
@@ -957,10 +970,13 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
         if not item.row.get("alias") and shortcut and shortcut not in claimed:
             claimed.add(shortcut)
             aliases[item.row["name"]] = shortcut
-    smoke = load_state(config_path).get("smoke") or {}
+    smoke = state.get("smoke") or {}
     rows = []
     for item in loaded:
         origin = {"layer": "shipped", "profile": "models.dev", "line": item.line}
+        if item.provider == "chatgpt" and item.followable and item.line == "openai/gpt sol":
+            plan = snapshot["providers"][PLAN_PROVIDER]["models"][item.model_id]
+            origin["sol_candidate"] = plan.get("tool_call") is True
         record = smoke.get(item.row["name"]) or {}
         if record.get("key") == smoke_key(item.row) and not record.get("ok", True):
             origin["smoke_error"] = record.get("error") or "test completion failed"

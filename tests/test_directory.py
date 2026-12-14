@@ -634,8 +634,19 @@ def test_plan_models_come_from_the_v2_api_in_the_v1_shape(corrections):
     assert key_row["name"] == "gpt-6.1-sol" and key_row["alternate_ids"] == ["gpt-6.1-sol-openai"]
     found = directory.layer({}, ready=_ready("chatgpt", "openai"), snapshot=snapshot, corrections=corrections)
     assert [row["name"] for row in found.rows] == ["gpt-6.1-sol-chatgpt", "gpt-6.1-sol"]
+    assert found.rows[0]["origin"]["sol_candidate"] is True
     # Pi's shortcut names the bare route, which answers in the provider order (the plan first).
     assert [row.get("alias") for row in found.rows] == [None, "gpt61sol"]
+
+
+def test_sol_on_plan_keeps_loading_when_the_api_is_a_version_ahead(corrections):
+    plan = directory.plan_models(V2_PLAN)
+    api = _api(openai=[_model("gpt-6.2-sol", canonical_model_id="openai/gpt-6.2-sol")])
+    labs = {"openai/gpt-6.2-sol": {"name": "GPT-6.2 Sol", "release_date": "2026-11-17"},
+            "openai/gpt-6.1-sol": {"name": "GPT-6.1 Sol", "release_date": "2026-09-29"}}
+    snapshot = _snapshot(corrections, {**api, "openai-codex": plan}, labs)
+    found = directory.layer({}, ready=_ready("chatgpt", "openai"), snapshot=snapshot, corrections=corrections)
+    assert {row["name"] for row in found.rows} == {"gpt-6.1-sol-chatgpt", "gpt-6.2-sol"}
 
 
 def test_a_failed_plan_list_keeps_the_plan_models_the_snapshot_had(corrections, state_dir):

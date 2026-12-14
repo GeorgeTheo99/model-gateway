@@ -1316,6 +1316,37 @@ def _update_catalog_names(add: dict[str, str] | None = None, remove: dict[str, s
 
 
 @_write_transaction
+def update_recommendations(changes: dict) -> dict:
+    """Check every affected default before one atomic write under the registry mutation lock."""
+    from src import directory, providers, recommendations
+
+    config = load_config_full()
+    choices = dict(recommendations.settings(config))
+    options = recommendations.candidates(providers.effective_model_inventory(), directory.load_state())
+    active = recommendations.resolve(config, options)
+    for slot, change in changes.items():
+        model = change["model"]
+        previous = active.get(slot) or choices.get(slot, {}).get("model")
+        if previous != change["expected"]:
+            raise ValueError("Recommendation changed. Refresh and review it again.")
+        if slot == recommendations.PLAN and model is None:
+            choices.pop(slot, None)  # resume automatic Sol releases
+        elif model not in options[slot]:
+            raise ValueError(f"Model is unavailable, untested or incompatible with {slot}.")
+        else:
+            record = {"model": model, "provider": options[slot][model]["provider"]}
+            rollback = previous if previous != model else choices.get(slot, {}).get("previous")
+            if rollback:
+                record["previous"] = rollback
+            choices[slot] = record
+    config.setdefault("catalog", {})["recommendations"] = choices
+    recommendations.settings(config)
+    _backup(CONFIG_PATH)
+    _atomic_write(CONFIG_PATH, yaml.safe_dump(config, sort_keys=False, default_flow_style=False))
+    return {slot: change["model"] for slot, change in changes.items()}
+
+
+@_write_transaction
 def update_directory_settings(changes: dict, *, dry_run: bool = False) -> dict:
     """Apply owner choices for the models.dev directory (docs/adr/0005-models-dev-directory.md).
 

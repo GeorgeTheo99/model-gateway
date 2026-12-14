@@ -149,6 +149,51 @@ My AI's Settings page both use it:
 | `POST /admin/api/directory/sync` | Sync now |
 | `PUT /admin/api/directory/settings` | Ranking, policies, followed lines, turned-on models |
 | `POST /admin/api/directory/holds/{id}` | Approve or reject a held change |
+| `POST /admin/api/recommendations` | Full admin with writes enabled: promote or roll back app defaults together |
+| `GET /v1/models/canonical?include=recommendations` | Client auth: optional top-level map of default names to available model IDs |
+
+### App defaults
+
+**Catalog → App defaults** is independent of catalog holds. Approving a price,
+turning a route on or following a line does not change an app default. Select
+a default and model, optionally check the other compatible defaults, then approve.
+Review the provider and price first. The gateway saves the choices in
+`catalog.recommendations`. **Roll back** restores the previous selection for
+that default, or choose another loaded model. An app without a previous gateway
+selection keeps its own initial default until the first promotion.
+
+- `cloud.chatgpt` follows only stable, vision- and tool-capable GPT Sol models
+  on the signed-in plan. Startup, sign-in and directory sync check the newest loaded
+  candidate with a short synthetic Responses request using the plan, not an API
+  key. A failed test does not disable an existing route. The last two successful
+  Sol releases are kept for rollback while still served. Pin one to pause
+  automatic promotion; **Follow newest Sol** resumes it.
+- `cloud.<provider>` for API providers and `voice.<provider>` are independent,
+  manually approved defaults. Voice never follows a chat promotion implicitly.
+- `open.text` and `open.vision` are provider-specific open model routes.
+  `local.best` and `local.fast` stay local. These require explicit approval.
+
+For example, to promote one tested model for two defaults in one transaction,
+send the following to `POST /admin/api/recommendations` (substitute the current
+gateway values from the admin directory's `recommendations` object, or `null`
+when not yet set):
+
+```json
+{
+  "open.text": {"expected": "glm-5.3-fw", "model": "glm-5.4-or"},
+  "cloud.openrouter": {"expected": null, "model": "glm-5.4-or"}
+}
+```
+
+A stale expected ID or incompatible target rejects the entire write. Send
+`model: null` only for `cloud.chatgpt` to resume automatic selection.
+The gateway keeps the current and preceding manual choices from normal
+directory retirement. Only matching caller-visible routes are published;
+an ungranted plan is not replaced by a paid key. A missing recommendation is
+not a reset. Unmodified clients see no new fields. Following apps refresh their
+own profiles independently, so propagation is eventual, not a simultaneous
+cutover. They retain explicit picks and retry failed registrations. This
+does not rewrite other namespaces or distribute choices to separate gateways.
 
 ### Scale
 

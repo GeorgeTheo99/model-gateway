@@ -29,6 +29,7 @@ from src.catalog import canonical_provider, entry_routable_ids
 from src.config_lock import config_write_lock
 from src.providers import (
     MODEL_INFO_PATH,
+    effective_model_inventory,
     catalog_status,
     config_validation,
     model_status,
@@ -43,7 +44,7 @@ from src.providers import (
     routable_ids,
     snapshot_registry as snapshot_provider_registry,
 )
-from src import alerts, bundle, chatgpt_auth, config_io, cost_limits, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, shipped
+from src import alerts, bundle, chatgpt_auth, config_io, cost_limits, custom_providers, databricks_models, directory, discovery, federation, inflight, ledger, local_runtime, onboarding, profiles, recommendations, shipped
 from src.version import CAPABILITIES, VERSION
 
 log = logging.getLogger("model-gateway")
@@ -1652,7 +1653,7 @@ def _loaded_routes() -> set[tuple[str, str]]:
 @router.get("/admin/api/directory")
 async def admin_directory_status(request: Request):
     """Directory sync state, snapshot and model lines with their current models."""
-    require_admin_or_scope(request, "catalog:manage")
+    principal = require_admin_or_scope(request, "catalog:manage")
     import src.providers as providers
 
     def build() -> dict:
@@ -1673,6 +1674,8 @@ async def admin_directory_status(request: Request):
         followed -= {line for line, on in owner["lines"].items() if not on}
         return {
             "settings": owner,
+            "recommendations": (recommendations.view(config, providers.effective_model_inventory())
+                                if principal is None else None),
             "ranking": directory.ranking(config, corrections),
             "default_ranking": list(corrections.ranking),
             "provider_policy": directory.provider_policy(config),
@@ -1741,6 +1744,30 @@ async def admin_directory_models(request: Request):
         return {"total": len(items), "offset": offset, "models": items[offset:offset + limit]}
 
     return await run_in_threadpool(build)
+
+
+@router.post("/admin/api/recommendations")
+async def admin_recommendation(request: Request):
+    """Promote a route for all following apps. A consumer must not change another app's defaults."""
+    require_admin_auth(request)
+    require_admin_writes()
+    try:
+        body = await request.json()
+    except ValueError:
+        return _bad_request("Invalid JSON body")
+    if not isinstance(body, dict) or not body or body.keys() - set(recommendations.SLOTS):
+        return _bad_request("Select at least one known default.")
+    for change in body.values():
+        if (not isinstance(change, dict) or set(change) != {"model", "expected"}
+                or any(v is not None and not isinstance(v, str) for v in change.values())):
+            return _bad_request("Provide the model and expected current model for each default.")
+    try:
+        result, error = _apply_registry_mutation(lambda: config_io.update_recommendations(body))
+    except ValueError as exc:
+        return _bad_request(str(exc), status=409)
+    if error:
+        return _bad_request(f"Could not save recommendation: {error}", status=409)
+    return result
 
 
 @router.put("/admin/api/directory/settings")
@@ -1845,9 +1872,32 @@ async def _smoke_test_and_export(retest_failed: bool) -> None:
     async with _smoke_lock:  # one test pass at a time: no route is tested (and paid for) twice
         await _refresh_workspace_tokens()
         changed = await run_in_threadpool(_smoke_test_directory, retest_failed)
+    await _check_sol()
     if changed:
         await _regenerate_catalogs()
         discovery.refresh()
+
+
+async def _check_sol() -> None:
+    async with _smoke_lock:
+        try:
+            async with asyncio.timeout(45):
+                # Raw directory rows have no availability or sign-in state.
+                inventory = await run_in_threadpool(effective_model_inventory)
+                passed = await recommendations.test_new_sol(inventory)
+            if passed:
+                with config_write_lock(config_io.CONFIG_PATH):
+                    directory.record_smoke(passed)
+        except Exception as exc:  # a probe must not fail a sync or log credentials
+            log.warning("Sol recommendation test deferred: %s", type(exc).__name__)
+
+
+def _plan_changed() -> None:
+    if chatgpt_auth.access_token():
+        _spawn(_check_sol())
+
+
+chatgpt_auth.on_change(_plan_changed)
 
 
 async def _sync_directory_and_export() -> dict:
@@ -4891,6 +4941,23 @@ _ADMIN_HTML = r"""
             <div id="catalogMsg" class="msg" role="status"></div>
             <p id="catalogSummary" class="small"></p>
             <div id="catalogReview"></div>
+            <section id="appDefaults" hidden>
+              <div class="sec-head"><h2>App defaults</h2></div>
+              <p class="small">Apps following a default pick it up on refresh. Saved model choices stay unchanged.
+                Cloud Best follows tested Sol releases on the ChatGPT plan unless you pin one.</p>
+              <div class="actions">
+                <label for="recSlot">Default</label><select id="recSlot"></select>
+                <span id="recCurrent" class="small"></span>
+              </div>
+              <div class="actions" data-mgmt>
+                <label for="recModel">Model</label><select id="recModel"></select>
+                <button class="btn" id="recApply">Approve</button>
+                <button class="btn secondary" id="recBack">Roll back</button>
+                <button class="btn secondary" id="recAuto">Follow newest Sol</button>
+              </div>
+              <div class="actions" id="recAlso" data-mgmt></div>
+              <p id="recFacts" class="small" role="status"></p>
+            </section>
             <div class="sec-head">
               <h2>Providers</h2>
               <button class="btn secondary" data-mgmt id="catalogResetRanking">
@@ -7343,8 +7410,62 @@ _ADMIN_HTML = r"""
           const [lab, words] = String(line).split("/");
           return (words || lab) + " (" + lab + ")";
         };
+        function renderRecommendations(rec) {
+          $("appDefaults").hidden = !rec;
+          if (!rec) return;
+          const slots = $("recSlot"), models = $("recModel");
+          const titles = { "cloud.chatgpt": "Cloud Best · ChatGPT", "open.text": "Open Best · Text",
+            "open.vision": "Open Best · Images", "local.best": "Local Best", "local.fast": "Local Fast" };
+          const old = slots.value || "cloud.chatgpt";
+          slots.replaceChildren(...Object.keys(rec.options).map((id) =>
+            new Option(titles[id] || id.replace(".", " · "), id, false, id === old)));
+          const slot = slots.value, choice = rec.choices[slot], names = rec.options[slot] || [];
+          const selected = models.dataset.slot === slot && names.includes(models.value) ? models.value : rec.active[slot];
+          models.dataset.slot = slot;
+          models.replaceChildren(...names.map((id) => new Option(id, id, false, id === selected)));
+          $("recCurrent").textContent = (rec.active[slot] || (choice ? choice.model + " (unavailable)" : "No gateway default")) +
+            (slot === "cloud.chatgpt" ? choice ? " · pinned" : " · automatic" : "");
+          $("recBack").hidden = !names.includes(choice?.previous);
+          $("recBack").textContent = "Roll back to " + (choice?.previous || "");
+          $("recAuto").hidden = slot !== "cloud.chatgpt" || !choice;
+          $("recApply").textContent = slot === "cloud.chatgpt" ? "Pin Sol" : "Approve";
+          renderRecommendationFacts();
+        }
+        function routeFacts(name) {
+          const row = cache.directory?.recommendations?.routes[name];
+          if (!row) return "No eligible route. Check the connection and test results.";
+          return row.provider + " · " + perMillion(row.pricing) +
+            (row.zdr ? " · zero retention" : "");
+        }
+        function renderRecommendationFacts() {
+          const name = $("recModel").value;
+          $("recApply").disabled = !name;
+          $("recFacts").textContent = routeFacts(name);
+          const slot = $("recSlot").value, rec = cache.directory.recommendations;
+          const shared = (key) => key.startsWith("open.") || (key.startsWith("cloud.") && key !== "cloud.chatgpt");
+          $("recAlso").innerHTML = !shared(slot) ? "" : Object.keys(rec.options)
+            .filter((key) => key !== slot && shared(key) && rec.options[key].includes(name) && rec.active[key] !== name)
+            .map((key) => '<label class="small"><input type="checkbox" value="' + esc(key) + '"> Also use for ' +
+              esc(key) + '</label>').join("");
+        }
+        function changeRecommendation(action) {
+          const rec = cache.directory.recommendations, slot = $("recSlot").value;
+          const expected = rec.active[slot] || rec.choices[slot]?.model || null;
+          const model = action === "recAuto" ? null : action === "recBack" ? rec.choices[slot].previous : $("recModel").value;
+          const next = model ? model + " (" + routeFacts(model) + ")" : "automatic Sol updates";
+          const changes = { [slot]: { model, expected } };
+          if (action === "recApply") {
+            for (const box of $("recAlso").querySelectorAll("input:checked")) {
+              changes[box.value] = { model, expected: rec.active[box.value] || rec.choices[box.value]?.model || null };
+            }
+          }
+          const before = Object.entries(changes).map(([key, c]) => key + " (" + (c.expected || "app default") + ")");
+          if (!confirm("Change " + before.join(", ") + " to " + next + " for all following apps?")) return;
+          catalogPost("/admin/api/recommendations", changes, "Defaults saved. Apps update on refresh.");
+        }
         function renderCatalog() {
           const d = cache.directory;
+          renderRecommendations(d?.recommendations);
           if (!d) {
             $("catalogSummary").textContent = "";
             return;
@@ -9468,6 +9589,10 @@ _ADMIN_HTML = r"""
             openConsumerConfirm("revoke", b.dataset.revokeConsumer);
             return;
           }
+          if (["recApply", "recBack", "recAuto"].includes(b.id)) {
+            changeRecommendation(b.id);
+            return;
+          }
           if (b.id === "catalogSyncBtn") {
             catalogPost("/admin/api/directory/sync", undefined, "Synced with models.dev.");
             return;
@@ -9588,6 +9713,8 @@ _ADMIN_HTML = r"""
         });
         for (const [id, event, fn] of [
           ["modelFilter", "input", renderModels],
+          ["recSlot", "change", () => renderRecommendations(cache.directory?.recommendations)],
+          ["recModel", "change", renderRecommendationFacts],
           ["lineFilter", "input", renderCatalog],
           ["lineShow", "change", renderCatalog],
           [
