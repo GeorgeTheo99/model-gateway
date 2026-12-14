@@ -6,11 +6,14 @@ dependencies = ["media-gen[engines]"]
 
 [tool.uv]
 package = false
+# The MLX engines already require opencv-python, which provides the same cv2 module.
+exclude-dependencies = ["opencv-python-headless"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [tool.uv.sources]
-# media-gen v0.7.0, pinned by commit: a tag can move.
-media-gen = { git = "https://github.com/GeorgeTheo99/media-gen", rev = "9ab4eee589e908ddd16c8268053a687a7ee48726" }
+ideogram-4-6 = { git = "https://github.com/ideogram-oss/ideogram4.6", rev = "8d4685de27e2ba222dee8c757842c923f4cbb67d" }
+# media-gen v0.8.0, pinned by commit: a tag can move.
+media-gen = { git = "https://github.com/GeorgeTheo99/media-gen", rev = "aa93b5e560a8fc5a7fb26ba96d23f1f8ad1a7c16" }
 # Pin the actual MLX-Video project; the PyPI name belongs to a different package.
 mlx-video = { git = "https://github.com/Blaizzy/mlx-video", rev = "87db56a51758fefb748a359b90a5283bb8ba4837" }
 # Its LTX-2.5 engine, ltx-2-mlx v0.18.0, is not on PyPI; uv does not inherit media-gen's own sources.

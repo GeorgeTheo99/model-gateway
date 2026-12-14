@@ -63,9 +63,9 @@ translation between them.
   errors per request, in SQLite.
 - **Federation** — explicitly configured gateway-to-gateway routes.
 - **Local image and video generation** — optional `model-gateway media add`
-  installs media-gen (FLUX 3 Image Klein, Qwen-Image 2.1, LTX-2.5 video with audio,
-  and Wan 2.2 image-to-video)
-  behind OpenAI-compatible `/v1/images/generations` and `/v1/videos`, with
+  installs media-gen (FLUX 3 Image Klein, Qwen-Image 2.1, Ideogram 4.6 Dev,
+  LTX-2.5 video with audio, and Wan 2.2 image-to-video)
+  behind OpenAI-compatible `/v1/images/generations`, `/v1/images/edits` and `/v1/videos`, with
   optional owner-supplied LoRA profiles kept on that Mac (`model-gateway media custom`)
   ([ADR 0004](docs/adr/0004-local-image-and-video-generation.md)).
 - **Speech** — OpenAI-compatible `/v1/audio/transcriptions` and `/v1/audio/speech`

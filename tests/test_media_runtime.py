@@ -141,6 +141,13 @@ def test_a_second_model_joins_and_video_skips_the_generation_check(gateway, mac)
     assert mr.installed() == ["flux3-image-klein", "ltx-2.5"]
 
 
+def test_ideogram_add_and_route(gateway, mac):
+    mr.add("ideogram-4.6-dev")
+    assert mr.installed() == ["ideogram-4.6-dev"]
+    providers.reload()
+    assert providers.resolve("ideogram-4.6-dev").modality == "image"
+
+
 def test_rows_load_only_while_this_gateway_manages_media(gateway, mac):
     assert mr.catalog_rows(_config()) == []
     mr.add("qwen-image-2.1")
@@ -277,13 +284,22 @@ def test_the_locked_runtime_pins_media_gen_by_commit():
     lock = (mr.RUNTIME_PROJECT / "uv.lock").read_text()
     assert f'source = {{ git = "{source["git"]}?rev={source["rev"]}#{source["rev"]}" }}' in lock
     for engine in ('name = "mflux"\nversion = "0.24.0"', 'name = "ltx-pipelines-mlx"\nversion = "0.18.0"',
-                   'name = "media-gen"\nversion = "0.7.0"', 'name = "mlx-video"\nversion = "0.0.1"'):
+                   'name = "media-gen"\nversion = "0.8.0"', 'name = "mlx-video"\nversion = "0.0.1"'):
         assert engine in lock
+    ideogram_source = project["tool"]["uv"]["sources"]["ideogram-4-6"]
+    assert ideogram_source["git"] == "https://github.com/ideogram-oss/ideogram4.6"
+    assert len(ideogram_source["rev"]) == 40
+    assert f'{ideogram_source["git"]}?rev={ideogram_source["rev"]}#{ideogram_source["rev"]}' in lock
     wan_source = project["tool"]["uv"]["sources"]["mlx-video"]
     assert wan_source["git"] == "https://github.com/Blaizzy/mlx-video"
     assert len(wan_source["rev"]) == 40
     assert f'{wan_source["git"]}?rev={wan_source["rev"]}#{wan_source["rev"]}' in lock
-    assert set(mr.MODELS) == {"flux3-image-klein", "qwen-image-2.1", "ltx-2.5", "wan2.2-i2v-a14b"}
+    assert set(mr.MODELS) == {
+        "flux3-image-klein", "qwen-image-2.1", "ideogram-4.6-dev", "ltx-2.5", "wan2.2-i2v-a14b",
+    }
+    ideogram = mr.MODELS["ideogram-4.6-dev"]
+    assert ideogram.modality == "image" and ideogram.gated
+    assert ideogram.download_bytes == 35_032_678_597 and ideogram.memory_gib == 96
     wan = mr.MODELS["wan2.2-i2v-a14b"]
     assert wan.modality == "video" and wan.license == "Apache-2.0"
     assert wan.download_bytes == 42_702_440_820

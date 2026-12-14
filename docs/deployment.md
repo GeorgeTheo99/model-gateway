@@ -477,6 +477,7 @@ The release curates the models it can install:
 |---|---|---|---|---|---|
 | `flux3-image-klein` | image | 20 GB | 28 GiB (Macs with 44 GiB and up) | ~31 s at 1024² | FLUX Kommunity (gated) |
 | `qwen-image-2.1` | image, strong text rendering | 33 GB | 74 GiB (90 GiB and up) | ~3.5 min at 1328² | Qwen Research (non-commercial) |
+| `ideogram-4.6-dev` | image generation and editing | 35 GB | 96 GiB admission floor (112 GiB and up) | ~101 s cold at 1024², ~84 s warm edit | Ideogram 4.6 Non-Commercial (gated) |
 | `ltx-2.5` | video with audio | 45 GB | 40 GiB (56 GiB and up) | ~3 min for 5 s at 1280×704 | LTX-2 Community (gated) |
 | `wan2.2-i2v-a14b` | silent image-to-video | 43 GB | 128 GiB admission floor (144 GiB and up) | ~5 min 16 s for 1 s at 512×288; larger clips not benchmarked | Apache-2.0 |
 
@@ -497,7 +498,7 @@ accepts 1–5 seconds, and defaults to 832×480. It requires both `ffmpeg` and `
 The pinned MLX-Video engine comes from Git, **not** the unrelated PyPI package of that name.
 
 `add` runs in the foreground. It builds media-gen and its engines (mflux,
-ltx-2-mlx, MLX-Video) from the locked `media-runtime/` project with uv into
+Ideogram 4.6 Dev on PyTorch MPS, ltx-2-mlx, MLX-Video) from the locked `media-runtime/` project with uv into
 `~/Library/Application Support/model-gateway/media/venv`, downloads the
 model's pinned files through `media-gen pull` (HTTPS only, resumable, capped at
 `MODEL_GATEWAY_MEDIA_DOWNLOAD_MBPS`, default 150, each file's SHA-256 or Git
@@ -521,7 +522,8 @@ Clients call the OpenAI-shaped endpoints on the gateway:
 - `POST /v1/images/generations` (`b64_json` only; extensions `seed`, `steps`, `guidance`).
 - `POST /v1/images/edits` (multipart: the same fields plus one to three `image`
   or `image[]` files, each up to 20 MiB): an image edited from, or composed of,
-  reference images. FLUX 3 Image Klein only; other image models refuse it.
+  reference images. FLUX 3 Image Klein and Ideogram 4.6 Dev only. Ideogram uses
+  12 steps by default, does not support `guidance`, and limits aspect ratios to 6:1.
 - `POST /v1/videos` (JSON, or multipart with an `input_reference` image;
   `seconds` 1-15; `size` snapped to multiples of 64, so `1280x720` becomes
   `1280x704`), then
