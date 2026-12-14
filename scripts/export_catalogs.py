@@ -194,7 +194,9 @@ def _set_bare_route_pi_id(alias_entry: dict, entry: dict, provider: str) -> None
         return
     if (entry.get("origin") or {}).get("profile") != "models.dev":
         return
-    if provider == "anthropic":
+    # Workspace routes must keep the exact upstream ID: bare names can
+    # otherwise switch to a non-workspace provider under provider ranking.
+    if provider == "anthropic" or entry.get("pool") == "databricks:auto":
         return
     if entry.get("provider_model_id") == name:
         return
@@ -206,7 +208,7 @@ def _set_bare_route_pi_id(alias_entry: dict, entry: dict, provider: str) -> None
     alias_entry["pi"] = merged
 
 
-def _effective_provider(entry: dict, config: dict, config_path: Path = DEFAULT_CONFIG) -> str:
+def _effective_provider(entry: dict, config: dict, config_path: Path = DEFAULT_CONFIG) -> str | None:
     """The provider a model actually routes to.
 
     Pooled models (``pool:`` with no meaningful ``provider:``) resolve to the
@@ -220,7 +222,7 @@ def _effective_provider(entry: dict, config: dict, config_path: Path = DEFAULT_C
         from src import databricks_models
 
         found = databricks_models.members(entry, config, databricks_models.load_coverage(config_path))
-        return found[0][0] if found else str(entry.get("provider") or "databricks")
+        return found[0][0] if found else None  # no passing test yet, even if a provider is named databricks
     if pool_name:
         members = (config.get("pools") or {}).get(str(pool_name)) or []
         if isinstance(members, str):
@@ -330,7 +332,10 @@ def render_model_aliases(
         alias = entry.get("alias")
         supported = entry.get("supported", True)
         provider = _effective_provider(entry, config, config_path)
-        if not _provider_serveable(provider, config, config_path):
+        # Auto-pool members already passed the router's workspace and smoke checks, including
+        # workspaces configured outside the providers: block.
+        if provider is None or (entry.get("pool") != "databricks:auto" and
+                                not _provider_serveable(provider, config, config_path)):
             continue  # this machine's gateway cannot route the model
         if not _model_available(entry, provider, config):
             continue  # the activated workspace(s) verifiably do not serve this endpoint

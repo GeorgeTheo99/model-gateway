@@ -130,6 +130,35 @@ serving-endpoint name (`databricks-gpt-6-2-sol`) or its Unity model-service name
 - Pools in `pools:`, `available_model_ids` and every workspace CLI command are
   unchanged.
 
+### When the Databricks listing trails the lab
+
+A workspace may list `system.ai.gpt-6-3-astra` before models.dev lists it on
+Databricks. The directory can map it in memory as `gpt-6.3-astra-dbx` when:
+
+- The exact `openai/gpt-6.3-astra` model is in the lab's own provider listing.
+  Named Claude versions use their hyphenated Anthropic id, for example
+  `system.ai.claude-opus-5-6` → `anthropic/claude-opus-5-6`. No fuzzy matches,
+  dated aliases or extra suffixes. A name in the lab index alone isn't enough.
+- The lab model is stable and has usable prices, positive limits, text input
+  and output, and explicit reasoning metadata (including recognized effort
+  levels if it reasons). The lab supplies these facts, including **lab prices,
+  not a verified Databricks quote**. Sync holds protect the source entry.
+- The newest stable Databricks route on that same named line is an unambiguous
+  earlier version. Only its wire API is reused: Chat or Responses for GPT,
+  explicit Anthropic Messages for Claude. A configured workspace must list
+  the new id or its twin and support that API.
+
+`GET /admin/api/directory/models` shows `lab_metadata:` and
+`databricks_template:` in `notes`. A native Databricks listing (even a skipped
+or deprecated twin) takes precedence. No snapshot, credential or owner row is
+created by the mapping. Owner priority, line following, explicit selection and
+per-workspace test completions remain in force.
+
+Only a passing pool can reach `model-aliases.json` for Pi. When a different
+route already owns the base shortcut (`gpt63astra`), the Databricks route gets
+its own shortcut (`gpt63astradbx`) if free. The gateway exports the alias file;
+Pi's renderer builds its own catalog from it.
+
 ### Models the directory doesn't map
 
 - These are never added automatically. `GET /admin/api/databricks` lists them

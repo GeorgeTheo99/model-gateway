@@ -23,7 +23,7 @@ from typing import Callable
 import httpx
 import yaml
 
-from src.catalog import ENABLED_THINKING_LEVELS, entry_routable_ids
+from src.catalog import ENABLED_THINKING_LEVELS, entry_routable_ids, pricing_problem
 
 log = logging.getLogger("model-gateway")
 
@@ -578,6 +578,8 @@ class Mapped:
     status: str = ""
     primary: bool = False
     """The route that serves this lab model on this provider (others are dated or alias ids)."""
+    lab_metadata: str = ""
+    """When mapped from the lab's own listing, the source to protect on sync."""
 
     @property
     def followable(self) -> bool:
@@ -751,13 +753,91 @@ def _alias_like(model_id: str) -> bool:
     return bool(_SKIPPED_ID.search(model_id.lower())) or "/routers/" in model_id
 
 
-def map_snapshot(snapshot: dict, corrections: Corrections) -> list[Mapped]:
+def _complete_lab_metadata(model: dict | None, item: Mapped) -> bool:
+    """Do not extend the normal mapper's best-effort defaults to a second provider."""
+    if not model or not item.followable or item.notes or pricing_problem(item.row["pricing"]):
+        return False
+    if item.row["base_model"].replace(".", "-") != item.model_id.replace(".", "-"):
+        return False
+    if not all(type(model["limit"][field]) is int and model["limit"][field] > 0 for field in ("context", "output")):
+        return False
+    if any(isinstance(model["cost"][field], bool) for field in ("input", "output")):
+        return False
+    if not isinstance(model["modalities"]["output"], list) or not isinstance(model.get("reasoning"), bool):
+        return False
+    inputs = model["modalities"].get("input")
+    if not isinstance(inputs, list) or "text" not in inputs:
+        return False
+    return not model["reasoning"] or any(
+        isinstance(option, dict) and option.get("type") == "effort"
+        and any(level in ENABLED_THINKING_LEVELS for level in option.get("values") or [])
+        for option in model.get("reasoning_options") or [])
+
+
+def _databricks_fallbacks(mapped: list[Mapped], snapshot: dict, corrections: Corrections,
+                           names: dict[str, str], config: dict, coverage: dict) -> list[Mapped]:
+    """Bridge a lagging Databricks listing in memory. Only its wire API comes from a prior version."""
+    from src import databricks_models as dbx
+
+    native = [item for item in mapped if item.provider == dbx.PROVIDER]
+    if not native or not coverage["workspaces"]:
+        return []
+    known = {name for item in native for name in dbx.twins(item.model_id)}
+    canonicals = {item.canonical for item in native}
+    labs = {item.canonical: item for item in mapped if item.provider == item.lab and item.primary
+            and item.canonical == f"{item.provider}/{item.model_id}"}
+    served = {name for record in coverage["workspaces"].values() for name in record.get("served") or []}
+    result = []
+    for model_id in sorted(served - known, key=lambda name: (not name.startswith("system.ai."), name)):
+        identity = dbx.named_model(model_id)
+        if not identity:
+            continue
+        canonical, family, version = identity
+        source = labs.get(canonical)
+        if canonical in canonicals or not source or source.line != f"{source.lab}/{family.replace('-', ' ')}":
+            continue
+        model = snapshot["providers"][source.lab]["models"].get(source.model_id)
+        lab = snapshot.get("labs", {}).get(canonical, {})
+        if (not _complete_lab_metadata(model, source)
+                or any(entry.get("status") not in (None, "", "stable", "active")
+                       or entry.get("family", family) != family for entry in (lab, model))):
+            continue
+        # Never cross lines (e.g. Astra -> Sol) or choose between conflicting templates.
+        templates = sorted((item for item in native if item.line == source.line and item.followable),
+                           key=lambda item: item.release_date, reverse=True)
+        if not templates or (len(templates) > 1 and templates[0].release_date == templates[1].release_date):
+            continue
+        template = templates[0]
+        prior = dbx.named_model(template.model_id)
+        days = _days_between(template.release_date, source.release_date)
+        if not prior or prior[:2] != (template.canonical, family) or prior[2] >= version or days is None or days < 0:
+            continue
+        route = snapshot["providers"][dbx.PROVIDER]["models"].get(template.model_id)
+        if not route or route.get("family", family) != family:
+            continue
+        npm = (route.get("provider") or {}).get("npm")
+        allowed = (None, "@ai-sdk/openai") if source.lab == "openai" else ("@ai-sdk/anthropic",)
+        if npm not in allowed:
+            continue
+        candidate = {**model, "id": model_id, "canonical_model_id": canonical, "provider": {"npm": npm}}
+        item = map_model(dbx.PROVIDER, candidate, snapshot, corrections, names)
+        if item.row and dbx.serving(item.row, config, coverage):
+            item.row["desc"] += f"; metadata and prices from {canonical}"
+            notes = (f"lab_metadata:{canonical}", f"databricks_template:{template.model_id}")
+            result.append(replace(item, primary=True, lab_metadata=canonical, notes=notes))
+            canonicals.add(canonical)
+    return result
+
+
+def map_snapshot(snapshot: dict, corrections: Corrections, *, config: dict | None = None,
+                 coverage: dict | None = None) -> list[Mapped]:
     """Every directory model of a snapshot, mapped or with the reason it is not offered.
 
     Route names are unique: when one provider serves a lab model under several ids (a dated
     snapshot, a ``-latest`` router), the plain id keeps the name and the others are named
     after their own id. A name two providers would share is a corrections bug; the later
-    one is not offered.
+    one is not offered. Passing config and coverage adds eligible workspace-only routes
+    after the native mappings have claimed their names.
     """
     names = base_names(snapshot)
     mapped = []
@@ -789,6 +869,11 @@ def map_snapshot(snapshot: dict, corrections: Corrections) -> list[Mapped]:
                 served.add((item.provider, item.canonical))
                 item = replace(item, primary=True)
         result.append(item)
+    if config is not None and coverage is not None:
+        for item in _databricks_fallbacks(result, snapshot, corrections, names, config, coverage):
+            if item.row["name"] not in claimed:
+                claimed[item.row["name"]] = item
+                result.append(item)
     return result
 
 
@@ -899,7 +984,10 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
     keep = keep | recommendations.keep(config, state)
     owner = settings(config)
     policy = provider_policy(config)
-    mapped = map_snapshot(snapshot, corrections)
+    from src import databricks_models
+
+    coverage = databricks_models.load_coverage(config_path)
+    mapped = map_snapshot(snapshot, corrections, config=config, coverage=coverage)
     current = current_models(mapped)
     followed = default_lines(mapped, current, snapshot, corrections)
     followed |= {line for line, on in owner["lines"].items() if on}
@@ -920,11 +1008,6 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
 
     def rank(item: Mapped) -> tuple:
         return (order.index(item.provider) if item.provider in order else len(order), item.row["name"])
-
-    # A Databricks route is served when a configured workspace serves its model (src.databricks_models).
-    from src import databricks_models
-
-    coverage = databricks_models.load_coverage(config_path)
 
     def served(item: Mapped) -> bool:
         if item.row.get("pool") == databricks_models.AUTO_POOL:
@@ -964,7 +1047,10 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
     for item in loaded:
         base = item.row["base_model"]
         if base in aliased or (base in bare and item.row["name"] != base):
-            continue
+            # A plan route can own the shortcut even when it has no exportable API key.
+            if item.row.get("pool") != databricks_models.AUTO_POOL:
+                continue
+            base = item.row["name"]
         aliased.add(base)
         shortcut = re.sub(r"[^a-z0-9]", "", base)
         if not item.row.get("alias") and shortcut and shortcut not in claimed:
@@ -977,6 +1063,8 @@ def layer(config: dict, *, ready: Callable[[dict, dict], bool], keep: frozenset[
         if item.provider == "chatgpt" and item.followable and item.line == "openai/gpt sol":
             plan = snapshot["providers"][PLAN_PROVIDER]["models"][item.model_id]
             origin["sol_candidate"] = plan.get("tool_call") is True
+        if item.lab_metadata:
+            origin["lab_metadata"] = item.lab_metadata
         record = smoke.get(item.row["name"]) or {}
         if record.get("key") == smoke_key(item.row) and not record.get("ok", True):
             origin["smoke_error"] = record.get("error") or "test completion failed"

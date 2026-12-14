@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -147,6 +148,22 @@ def twins(model_id: str) -> list[str]:
                                _UNITY_PREFIX + _LEGACY_PREFIX + core]))
 
 
+def named_model(model_id: str) -> tuple[str, str, tuple[int, ...]] | None:
+    """Exact lab id, named family and version; never strip variants, dates or custom suffixes."""
+    if not model_id.startswith((_UNITY_PREFIX, _LEGACY_PREFIX)):
+        return None
+    core = model_id.removeprefix(_UNITY_PREFIX).removeprefix(_LEGACY_PREFIX)
+    if match := re.fullmatch(r"gpt-([1-9][0-9]?(?:-[0-9]{1,2})?)-([a-z]+)", core):
+        version, name = match.groups()
+        canonical, family = f"openai/gpt-{version.replace('-', '.')}-{name}", f"gpt-{name}"
+    elif match := re.fullmatch(r"claude-([a-z]+)-([1-9][0-9]?(?:-[0-9]{1,2})?)", core):
+        name, version = match.groups()
+        canonical, family = f"anthropic/{core}", f"claude-{name}"
+    else:
+        return None
+    return canonical, family, tuple(map(int, version.split("-")))
+
+
 def bind_directory_row(row: dict, model: dict) -> None:
     """Make a mapped models.dev Databricks row a route over every serving workspace (in place).
 
@@ -261,9 +278,9 @@ def _serving(row: dict, config: dict, coverage: dict) -> list[tuple[str, str, st
     return found
 
 
-def serving(row: dict, config: dict) -> list[tuple[str, str, str]]:
+def serving(row: dict, config: dict, coverage: dict | None = None) -> list[tuple[str, str, str]]:
     """``(workspace, upstream id, route key)`` for every workspace listing the row's model, whatever its tests."""
-    return _serving(row, config, load_coverage())
+    return _serving(row, config, load_coverage() if coverage is None else coverage)
 
 
 def forget_routes(keys: set[str], config_path: Path | None = None) -> None:

@@ -11,6 +11,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from scripts import export_catalogs
 from src import admin, circuit, config_io, directory, providers, shipped
 from src import databricks_models as dbx
 from src.server import app
@@ -184,6 +185,135 @@ def test_the_release_snapshot_lists_databricks_models(corrections):
             if item.provider == "databricks" and item.row is not None]
     assert len(rows) > 20 and all(row["pool"] == dbx.AUTO_POOL and row["name"].endswith("-dbx") for row in rows)
     assert {"claude-opus-5.5-dbx", "gpt-6.2-sol-dbx"} <= {row["name"] for row in rows}
+
+
+@pytest.fixture
+def next_models(env, listing):
+    """The labs and workspace know two new versions; the Databricks listing does not."""
+    snapshot, _ = directory.load_snapshot()
+    previous = _model("system.ai.gpt-6-2-astra", "openai/gpt-6.2-astra")
+    snapshot["providers"]["databricks"]["models"][previous["id"]] = previous
+    snapshot["labs"][previous["canonical_model_id"]] = {"name": "GPT-6.2 Astra", "release_date": "2026-11-17"}
+    for lab, model_id, name, family in [("openai", "gpt-6.3-astra", "GPT-6.3 Astra", "gpt-astra"),
+                                        ("anthropic", "claude-opus-5-6", "Claude Opus 5.6", "claude-opus")]:
+        canonical = f"{lab}/{model_id}"
+        model = {**_model(model_id, canonical), "name": name, "family": family, "release_date": "2026-11-25",
+                 "limit": {"context": 222000, "output": 5555}, "cost": {"input": 6, "output": 31},
+                 "modalities": {"input": ["text"], "output": ["text"]},
+                 "reasoning_options": [{"type": "effort", "values": ["low", "max"]}]}
+        snapshot["providers"][lab] = {"models": {model_id: model}}
+        snapshot["labs"][canonical] = {"name": name, "family": family, "release_date": model["release_date"]}
+        listing[0]["https://a.cloud.databricks.com"]["unity"].append("system.ai." + model_id.replace(".", "-"))
+    return snapshot
+
+
+def test_covered_lab_successors_use_exact_metadata_and_test_the_databricks_wire_api(next_models, client, smoke, env):
+    before = json.dumps(next_models)
+    assert "gpt-6.3-astra-dbx" not in providers._load_models()
+    assert client.post("/admin/api/databricks/discover", headers=ADMIN).status_code == 200
+    assert json.dumps(next_models) == before
+    rows = providers._load_models()
+    astra = rows["gpt-6.3-astra-dbx"]
+    assert astra["origin"]["lab_metadata"] == "openai/gpt-6.3-astra"
+    assert (astra["context"], astra["max_output_tokens"], astra["vision"]) == (222000, 5555, False)
+    assert astra["pricing"] == {"input": 6, "output": 31} and astra["thinking_levels"] == ["low", "max"]
+    assert providers.resolve("databricks-gpt-6-3-astra").provider == "ws-a"
+    root = "https://a.cloud.databricks.com/ai-gateway"
+    assert (f"{root}/mlflow/v1/chat/completions", "system.ai.gpt-6-3-astra") in smoke["calls"]
+    assert (f"{root}/anthropic/v1/messages", "system.ai.claude-opus-5-6") in smoke["calls"]
+    status = client.get("/admin/api/databricks", headers=ADMIN).json()
+    assert status["unmapped"] == {"system.ai.custom-llm": ["ws-a"]}
+    offered = client.get("/admin/api/directory/models?provider=databricks&q=gpt-6-3-astra", headers=ADMIN).json()
+    assert offered["models"][0]["notes"] == ["lab_metadata:openai/gpt-6.3-astra",
+                                            "databricks_template:system.ai.gpt-6-2-astra"]
+    config = providers._load_config()
+    entries = export_catalogs._merged_entries(providers.MODEL_INFO_PATH, config, env)
+    aliases = export_catalogs.render_model_aliases(entries, config, env)
+    exported = aliases["cloud:system.ai.gpt-6-3-astra"]
+    assert not exported.get("pi", {}).get("id")  # Pi must send the workspace ID, not a bare cross-provider name
+    assert (exported["alias"], exported["provider"], exported["context"]) == ("gpt63astra", "ws-a", 222000)
+    assert aliases["cloud:system.ai.claude-opus-5-6"]["protocol"] == "anthropic"
+
+
+@pytest.mark.parametrize("change", ["missing_lab", "mismatched_id", "family", "no_template", "unknown_api",
+                                     "preview", "missing_limits", "missing_price", "no_efforts", "native_rejected"])
+def test_unsafe_fallbacks_stay_unmapped(next_models, change):
+    data = next_models["providers"]
+    native = data["databricks"]["models"]
+    model = data["openai"]["models"]["gpt-6.3-astra"]
+    if change == "missing_lab":
+        del data["openai"]
+    elif change == "no_template":
+        del native["system.ai.gpt-6-2-astra"]  # Sol isn't Astra
+    elif change == "unknown_api":
+        native["system.ai.gpt-6-2-astra"]["provider"] = {"npm": "unknown"}
+    elif change == "native_rejected":
+        native["databricks-gpt-6-3-astra"] = {**model, "id": "databricks-gpt-6-3-astra", "status": "deprecated"}
+    else:
+        model.update({"mismatched_id": {"canonical_model_id": "openai/gpt-6.2-astra"}, "family": {"family": "gpt-sol"},
+                      "preview": {"status": "beta"}, "missing_limits": {"limit": {}}, "missing_price": {"cost": {}},
+                      "no_efforts": {"reasoning_options": []}}[change])
+    _discover()
+    mapped, _, _ = admin._directory_mapped()
+    assert not any(item.provider == "databricks" and item.canonical == "openai/gpt-6.3-astra" and item.row
+                   for item in mapped)
+
+
+def test_only_exact_named_versions_use_an_unambiguous_earlier_template(next_models):
+    for name in ("custom-gpt-6-3-astra", "system.ai.gpt-6-3-astra-healthcare", "system.ai.gpt-6-3",
+                 "system.ai.claude-opus-5-6-20261125", "system.ai.claude-opus-latest"):
+        assert dbx.named_model(name) is None
+    native = next_models["providers"]["databricks"]["models"]
+    native["databricks-gpt-6-astra"] = _model("databricks-gpt-6-astra", "openai/gpt-6-astra", "@ai-sdk/openai")
+    next_models["labs"]["openai/gpt-6-astra"] = {"name": "GPT-6 Astra", "release_date": "2026-11-17"}
+    _discover()
+    providers.reload()
+    assert "gpt-6.3-astra-dbx" not in providers._load_models()
+
+
+def test_first_listing_prevents_a_manual_add_and_native_metadata_takes_over(next_models, client, smoke, monkeypatch):
+    model_id = "system.ai.gpt-6-3-astra"
+    response = client.post("/admin/api/providers/databricks/models", headers=ADMIN, json={"model": model_id})
+    assert response.status_code == 409 and response.json()["code"] == "in_directory"
+    monkeypatch.setattr(directory, "sync", lambda **kwargs: kwargs)
+    assert ("openai", "gpt-6.3-astra") in admin._sync_directory()["protect"]
+    native = next_models["providers"]["databricks"]["models"]
+    native[model_id] = _model(model_id, "openai/gpt-6.3-astra", "@ai-sdk/openai")
+    providers.reload()
+    astra = providers._load_models()[model_id]
+    assert "lab_metadata" not in astra["origin"]
+    assert astra["context"] == 1_000_000 and astra["api_style"] == "open_responses"
+
+
+def test_a_plan_shortcut_does_not_hide_the_databricks_export(next_models, smoke, env):
+    next_models["providers"][directory.PLAN_PROVIDER] = next_models["providers"]["openai"]
+    _discover()
+    providers.reload()
+    _test_all()
+    config = providers._load_config()
+    entries = export_catalogs._merged_entries(providers.MODEL_INFO_PATH, config, env)
+    exported = export_catalogs.render_model_aliases(entries, config, env)
+    assert exported["cloud:system.ai.gpt-6-3-astra"]["alias"] == "gpt63astradbx"
+    assert providers._load_models()["gpt63astra"]["provider"] == "chatgpt"
+
+
+def test_auto_routes_respect_manual_twins_follow_settings_and_route_smoke(next_models, env, smoke):
+    _discover()
+    config = providers._load_config()
+    config["catalog"] = {"directory": {"lines": {"openai/gpt astra": False}}}
+    config["models"] = [{"name": "my-opus", "provider": "ws-b", "provider_model_id": "databricks-claude-opus-5-6"}]
+    env.write_text(yaml.safe_dump(config))
+    providers.reload()
+    assert "gpt-6.3-astra-dbx" not in providers._load_models()
+    assert "claude-opus-5.6-dbx" not in providers._load_models()
+    config["catalog"]["directory"]["models"] = ["gpt-6.3-astra-dbx"]
+    env.write_text(yaml.safe_dump(config))
+    providers.reload()
+    assert providers.model_availability("gpt-6.3-astra-dbx")["reason"] == "no_serving_workspace"
+    smoke["failing"].add("ws-a")
+    _test_all()
+    assert "gpt-6.3-astra-dbx" not in providers._load_models()
+    assert providers.resolve("my-opus").provider == "ws-b"
 
 
 def test_twins_cover_legacy_and_unity_names():
@@ -425,12 +555,6 @@ def test_listing_and_adding_a_model_the_directory_doesnt_map_checks_every_worksp
 
 
 def test_exported_aliases_list_a_databricks_route_on_its_first_serving_workspace(env, listing, smoke):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("export_catalogs", providers.Path(__file__).parents[1]
-                                                  / "scripts" / "export_catalogs.py")
-    export = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(export)
     _discover()
     row = {"name": "gpt-6.2-sol-dbx", "provider": "databricks", "pool": dbx.AUTO_POOL,
            "provider_model_id": "system.ai.gpt-6-2-sol", "context": 1000, "max_output_tokens": 100}
@@ -438,11 +562,12 @@ def test_exported_aliases_list_a_databricks_route_on_its_first_serving_workspace
     config = providers._load_config()
     # A legacy coverage stamp from `workspace add --allow-partial` doesn't hide a directory route.
     config["providers"]["ws-b"]["available_model_ids"] = ["databricks-other"]
-    assert export._effective_provider(row, config, env) == "ws-a"
-    assert export._model_available(row, "ws-a", config) is True
-    nowhere = {**row, "provider_model_id": "databricks-not-served"}
-    assert export._effective_provider(nowhere, config, env) == "databricks"
-    assert export._provider_serveable("databricks", config, env) is False
+    assert export_catalogs._effective_provider(row, config, env) == "ws-a"
+    assert export_catalogs._model_available(row, "ws-a", config) is True
+    # Even a ready provider named databricks must not export a model without a passing workspace.
+    config["providers"]["databricks"] = WORKSPACES["ws-a"]
+    nowhere = {**row, "provider_model_id": "databricks-not-served", "alias": "nowhere"}
+    assert export_catalogs.render_model_aliases([nowhere], config, env) == {}
 
 
 def test_failover_names_the_model_by_the_backup_workspace_s_own_id(env, listing, smoke, monkeypatch):
