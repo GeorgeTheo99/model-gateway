@@ -577,6 +577,13 @@ def provider_credits_exhausted(provider: str, *, now: float | None = None) -> bo
     return (time.time() if now is None else now) < until
 
 
+def provider_credits_exhausted_until(provider: str, *, now: float | None = None) -> float | None:
+    """Epoch timestamp when ``provider``'s credit-exhaustion backoff expires, or None."""
+    key = _canonical_provider(provider)
+    until = _provider_exhausted_until.get(key, 0.0)
+    return until if (time.time() if now is None else now) < until else None
+
+
 def clear_provider_credits_exhausted(provider: str | None = None) -> None:
     if provider is None:
         _provider_exhausted_until.clear()
@@ -1732,14 +1739,182 @@ def provider_endpoint(provider: str) -> tuple[str, str] | None:
     return str(config["base_url"]).rstrip("/"), str(config.get("api_key") or "")
 
 
+def _live_routing_for_model(
+    model: dict,
+    *,
+    raw_models: dict[str, dict],
+    by_base_model: dict[str, list[dict]],
+    preference: list[str],
+    config: dict,
+    decisions: dict[str, cost_limits.ProviderDecision],
+    now: float,
+) -> dict:
+    """Live routing and ranked tier state for one catalog model (mirrors ``base_model_route``)."""
+    name = model.get("name", "")
+    provider = _canonical_provider(model.get("effective_provider") or model.get("provider", ""))
+    base_model = model.get("base_model")
+    is_bare_base = bool(
+        base_model
+        and name == base_model
+        and not model.get("pool")
+        and (model.get("origin") or {}).get("layer") != "pack"
+    )
+    if not is_bare_base:
+        return {
+            "effective_provider": provider,
+            "effective_route": name,
+            "on_fallback": False,
+            "active_tier": None,
+            "fallback_from": None,
+            "fallback_reason": None,
+            "fallback_until": None,
+            "fallback_policy_id": None,
+            "ranked_routes": [],
+        }
+
+    is_local = provider == "omlx"
+    locality = "local_only" if is_local else "cloud_explicit"
+    candidates = [
+        cand for cand in by_base_model.get(base_model, ())
+        if (_canonical_provider(cand.get("provider")) == "omlx") == is_local
+    ]
+    if len(candidates) <= 1:
+        return {
+            "effective_provider": provider,
+            "effective_route": name,
+            "on_fallback": False,
+            "active_tier": None,
+            "fallback_from": None,
+            "fallback_reason": None,
+            "fallback_until": None,
+            "fallback_policy_id": None,
+            "ranked_routes": [],
+        }
+
+    def rank(cand: dict) -> int:
+        cand_prov = _canonical_provider(cand.get("provider"))
+        return preference.index(cand_prov) if cand_prov in preference else len(preference)
+
+    ordered = sorted(candidates, key=rank)
+    rerouted = base_model_route(name, locality=locality)
+    effective_route = rerouted or name
+    effective_entry = raw_models.get(effective_route) or model
+    effective_provider = _canonical_provider(effective_entry.get("provider") or provider)
+
+    ranked_routes: list[dict] = []
+    for cand in ordered:
+        cand_name = cand["name"]
+        cand_prov = _canonical_provider(cand.get("provider"))
+        avail = _availability_for_entry(cand_name, cand)
+        state = "ready"
+        until_ts: float | None = None
+        policy_id: str | None = None
+        if cand_prov == chatgpt_auth.PROVIDER and chatgpt_auth.usage_limited(now=now):
+            state = "usage_limited"
+            until_ts = chatgpt_auth.usage_limited_until(now=now)
+        elif provider_credits_exhausted(cand_prov, now=now):
+            state = "credits_exhausted"
+            until_ts = provider_credits_exhausted_until(cand_prov, now=now)
+        elif not avail["available"]:
+            continue  # unconfigured / disabled providers stay out of the live tier chain
+        else:
+            decision = decisions.get(cand_prov)
+            if decision is None:
+                decision = cost_limits.evaluate_for_routing(cand_prov, config, now=now)
+                decisions[cand_prov] = decision
+            if decision.exceeded:
+                bp = decision.blocking_policy
+                policy_id = bp.policy_id if bp is not None else None
+                until_ts = bp.blocking_rule.resets_at if (bp is not None and bp.blocking_rule is not None) else None
+                state = "cost_limit_block" if decision.action == "block" else "cost_limit_fallback"
+
+        ranked_routes.append({
+            "tier": len(ranked_routes) + 1,
+            "provider": cand_prov,
+            "route": cand_name,
+            "state": state,
+            "active": cand_name == effective_route,
+            **({"until_ts": until_ts} if until_ts is not None else {}),
+            **({"policy_id": policy_id} if policy_id is not None else {}),
+        })
+
+    if len(ranked_routes) <= 1:
+        return {
+            "effective_provider": effective_provider,
+            "effective_route": effective_route,
+            "on_fallback": False,
+            "active_tier": None,
+            "fallback_from": None,
+            "fallback_reason": None,
+            "fallback_until": None,
+            "fallback_policy_id": None,
+            "ranked_routes": [],
+        }
+
+    primary = ranked_routes[0]
+    active_entry = next((r for r in ranked_routes if r["active"]), None)
+    on_fallback = bool(active_entry and active_entry["route"] != primary["route"])
+    return {
+        "effective_provider": effective_provider,
+        "effective_route": effective_route,
+        "on_fallback": on_fallback,
+        "active_tier": active_entry["tier"] if active_entry else None,
+        "fallback_from": primary["provider"] if on_fallback else None,
+        "fallback_reason": primary["state"] if on_fallback else None,
+        "fallback_until": primary.get("until_ts") if on_fallback else None,
+        "fallback_policy_id": primary.get("policy_id") if on_fallback else None,
+        "ranked_routes": ranked_routes,
+    }
+
+
+def summarize_active_fallbacks(models: list[dict]) -> list[dict]:
+    """Group currently stepped-over bare models by ``(from_provider, to_provider, reason)``."""
+    grouped: dict[tuple[str, str, str], dict] = {}
+    for m in models:
+        if not m.get("on_fallback"):
+            continue
+        src = m.get("fallback_from") or ""
+        dst = m.get("effective_provider") or m.get("provider") or ""
+        reason = m.get("fallback_reason") or "stepped_over"
+        if not src or not dst:
+            continue
+        key = (src, dst, reason)
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "from_provider": src,
+                "to_provider": dst,
+                "reason": reason,
+                "until_ts": m.get("fallback_until"),
+                "policy_id": m.get("fallback_policy_id"),
+                "models": [],
+            }
+            grouped[key] = entry
+        entry["models"].append(m["name"])
+    return list(grouped.values())
+
+
 @_registry_locked
 def model_status() -> list[dict]:
     """Return the shared effective inventory in the admin API shape."""
+    config = _load_config()
     states = {p["id"]: p["state"] for p in provider_status()}
     configured = _configured_provider_ids() | {"omlx"}
-    fallback_map = _load_config().get("model_fallbacks") or {}
+    fallback_map = config.get("model_fallbacks") or {}
     if not isinstance(fallback_map, dict):
         fallback_map = {}
+    raw_models = _load_models()
+    try:
+        preference = shipped.provider_preference(config)
+    except ValueError:
+        preference = []
+    by_base_model: dict[str, list[dict]] = {}
+    for entry in {id(v): v for v in raw_models.values()}.values():
+        bm = entry.get("base_model")
+        if bm and (entry.get("origin") or {}).get("layer") != "pack":
+            by_base_model.setdefault(bm, []).append(entry)
+    routing_decisions: dict[str, cost_limits.ProviderDecision] = {}
+    now = time.time()
     result = []
     for model in effective_model_inventory():
         provider = _canonical_provider(model.get("effective_provider") or model.get("provider", ""))
@@ -1755,6 +1930,15 @@ def model_status() -> list[dict]:
         # is intentionally unused here, not broken. Pools are explicit routing
         # config, so an unroutable pool model still needs attention.
         intentionally_unavailable = not model.get("pool") and provider_state in {"not_connected", "disabled"}
+        live = _live_routing_for_model(
+            model,
+            raw_models=raw_models,
+            by_base_model=by_base_model,
+            preference=preference,
+            config=config,
+            decisions=routing_decisions,
+            now=now,
+        )
         result.append({
             "id": model.get("id"),
             "name": model.get("name", ""),
@@ -1795,6 +1979,7 @@ def model_status() -> list[dict]:
             "pricing": model.get("pricing"),
             "pricing_status": _pricing_status(model),
             "enabled": model.get("enabled", True),
+            **live,
         })
     return result
 

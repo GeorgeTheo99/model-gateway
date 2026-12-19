@@ -180,6 +180,12 @@ def usage_limited(now: float | None = None) -> bool:
     return (time.time() if now is None else now) < _limited_until
 
 
+def usage_limited_until(now: float | None = None) -> float | None:
+    """Epoch timestamp when the current ChatGPT usage-limit backoff expires, or None."""
+    current = time.time() if now is None else now
+    return _limited_until if current < _limited_until else None
+
+
 def access_token() -> str:
     """The current access token for the provider config, or "" when signed out.
 

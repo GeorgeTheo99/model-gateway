@@ -115,3 +115,11 @@ def test_cost_limits_and_alerts_are_wired_and_gated():
     assert '"/admin/api/alerts?limit=50"' in _ADMIN_HTML
     lock_body = _ADMIN_HTML.split("function lock(")[1].split("async function unlock(")[0]
     assert "resetCostLimit();" in lock_body
+
+
+def test_live_routing_and_active_fallback_ui_defaults():
+    assert "<th>Routing now</th>" in _ADMIN_HTML
+    assert '<option value="requests" selected>Most requests</option>' in _ADMIN_HTML
+    assert "Fallback active:" in _ADMIN_HTML
+    assert "active_fallbacks" in _ADMIN_HTML
+    assert "rankedTiersMarkup" in _ADMIN_HTML

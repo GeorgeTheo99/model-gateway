@@ -824,3 +824,91 @@ def test_admin_api_alerts_list_ndjson_ack_config_and_test(monkeypatch, tmp_path)
     assert ack.status_code == 200
     assert client.get("/admin/api/alerts?unacknowledged=true", headers=ADMIN).json()["alerts"] == []
 
+
+def test_admin_models_reports_live_routing_and_active_fallbacks(monkeypatch, tmp_path):
+    # Normal Tier 1 (Google direct active, OpenRouter standby)
+    _configure(
+        monkeypatch,
+        tmp_path,
+        policies=[
+            {
+                "id": "google-monthly",
+                "provider": "google",
+                "on_exceeded": "fallback",
+                "fallback_provider": "openrouter",
+                "rules": [{"window": "calendar_month", "limit_usd": 40.0}],
+            }
+        ],
+    )
+    client = TestClient(server.app)
+
+    r_ok = client.get("/admin/api/models", headers=ADMIN)
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["active_fallbacks"] == []
+    neon = next(m for m in body["models"] if m["name"] == "gemini-4-neon")
+    assert neon["effective_provider"] == "google"
+    assert neon["effective_route"] == "gemini-4-neon-google"
+    assert neon["on_fallback"] is False
+    assert neon["active_tier"] == 1
+    assert [(t["tier"], t["provider"], t["active"], t["state"]) for t in neon["ranked_routes"]] == [
+        (1, "google", True, "ready"),
+        (2, "openrouter", False, "ready"),
+    ]
+    pinned = next(m for m in body["models"] if m["name"] == "gemini-4-neon-google")
+    assert pinned["effective_provider"] == "google"
+    assert pinned["on_fallback"] is False
+    assert pinned["ranked_routes"] == []
+
+    # Cost-limit fallback active -> OpenRouter becomes Tier 2 active, surfaced in active_fallbacks
+    _record_spend("google", 45.0)
+    r_fb = client.get("/admin/api/models", headers=ADMIN).json()
+    neon_fb = next(m for m in r_fb["models"] if m["name"] == "gemini-4-neon")
+    assert neon_fb["effective_provider"] == "openrouter"
+    assert neon_fb["on_fallback"] is True
+    assert neon_fb["active_tier"] == 2
+    assert neon_fb["fallback_from"] == "google"
+    assert neon_fb["fallback_reason"] == "cost_limit_fallback"
+    assert neon_fb["fallback_policy_id"] == "google-monthly"
+    assert len(r_fb["active_fallbacks"]) == 1
+    assert r_fb["active_fallbacks"][0]["from_provider"] == "google"
+    assert r_fb["active_fallbacks"][0]["to_provider"] == "openrouter"
+    assert r_fb["active_fallbacks"][0]["reason"] == "cost_limit_fallback"
+    assert "gemini-4-neon" in r_fb["active_fallbacks"][0]["models"]
+
+    # Credit-exhaustion backoff -> surfaces credits_exhausted with until_ts
+    _configure(monkeypatch, tmp_path)
+    providers.note_provider_credits_exhausted("google")
+    try:
+        r_cr = client.get("/admin/api/models", headers=ADMIN).json()
+        neon_cr = next(m for m in r_cr["models"] if m["name"] == "gemini-4-neon")
+        assert neon_cr["effective_provider"] == "openrouter"
+        assert neon_cr["on_fallback"] is True
+        assert neon_cr["fallback_reason"] == "credits_exhausted"
+        assert neon_cr["fallback_until"] is not None
+        assert r_cr["active_fallbacks"][0]["reason"] == "credits_exhausted"
+        assert r_cr["active_fallbacks"][0]["until_ts"] is not None
+    finally:
+        providers.clear_provider_credits_exhausted("google")
+
+    # Hard block policy -> stays on Google (no silent fallback) and marks Tier 1 cost_limit_block
+    _configure(
+        monkeypatch,
+        tmp_path,
+        policies=[
+            {
+                "id": "google-block-50",
+                "provider": "google",
+                "on_exceeded": "block",
+                "rules": [{"window": "calendar_month", "limit_usd": 50.0}],
+            }
+        ],
+    )
+    _record_spend("google", 55.0)
+    r_blk = client.get("/admin/api/models", headers=ADMIN).json()
+    assert r_blk["active_fallbacks"] == []
+    neon_blk = next(m for m in r_blk["models"] if m["name"] == "gemini-4-neon")
+    assert neon_blk["effective_provider"] == "google"
+    assert neon_blk["on_fallback"] is False
+    assert neon_blk["ranked_routes"][0]["state"] == "cost_limit_block"
+

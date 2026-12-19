@@ -36,6 +36,7 @@ from src.providers import (
     provider_endpoint,
     provider_status,
     standalone_provider_status,
+    summarize_active_fallbacks,
     unmatched_model_names,
     workspace_pool_status,
     registry_transaction as provider_registry_transaction,
@@ -220,7 +221,8 @@ def _local_ai_error(exc: Exception, *, status: int) -> JSONResponse:
 @router.get("/admin/api/models")
 async def admin_models(request: Request):
     require_admin_auth(request)
-    return {"models": model_status()}
+    models = model_status()
+    return {"models": models, "active_fallbacks": summarize_active_fallbacks(models)}
 
 
 @router.get("/admin/api/workspace-pools")
@@ -4456,6 +4458,7 @@ _ADMIN_HTML = r"""
                 <thead>
                   <tr>
                     <th>Model</th>
+                    <th>Routing now</th>
                     <th class="num">Requests</th>
                     <th class="num">Known cost</th>
                     <th>Share of cost</th>
@@ -4463,7 +4466,7 @@ _ADMIN_HTML = r"""
                 </thead>
                 <tbody>
                   <tr class="empty">
-                    <td colspan="4">Loading usage…</td>
+                    <td colspan="5">Loading usage…</td>
                   </tr>
                 </tbody>
               </table>
@@ -4542,10 +4545,10 @@ _ADMIN_HTML = r"""
                 </select></label
               ><label for="modelSort"
                 >Sort<select id="modelSort">
-                  <option value="">Catalog order</option>
+                  <option value="requests" selected>Most requests</option>
                   <option value="recent">Recently used</option>
-                  <option value="requests">Most requests</option>
                   <option value="cost">Highest cost</option>
+                  <option value="">Catalog order</option>
                   <option value="name">Name</option>
                 </select></label
               ><span id="modelsMeta" class="meta"></span>
@@ -6366,10 +6369,122 @@ _ADMIN_HTML = r"""
               )
             : '<p class="muted">Runtime details not loaded.</p>';
         }
+        function fallbackReasonLabel(reason) {
+          return (
+            {
+              usage_limited: "usage limit reached",
+              credits_exhausted: "prepaid credits depleted",
+              cost_limit_fallback: "cost limit reached",
+              cost_limit_block: "blocked by cost limit",
+            }[reason] || "stepped over"
+          );
+        }
+        function liveConnectionCell(m, groups) {
+          if (groups && groups.length)
+            return groups
+              .map((g) => button("data-show-pool", g.id, g.id))
+              .join(" ");
+          const eff = m.effective_provider || m.provider;
+          if (m.on_fallback) {
+            const detail =
+              "from " +
+              (m.fallback_from || "primary") +
+              " (" +
+              fallbackReasonLabel(m.fallback_reason) +
+              (m.fallback_until ? " until " + clock(m.fallback_until) : "") +
+              ")";
+            return (
+              providerLink(eff) +
+              " " +
+              pill("warn", "Tier " + (m.active_tier || 2) + " fallback") +
+              '<span class="small">' +
+              esc(detail) +
+              "</span>"
+            );
+          }
+          const tiers = m.ranked_routes || [];
+          if (tiers.length > 1) {
+            const standby = tiers
+              .filter((r) => !r.active)
+              .map((r) => r.provider);
+            return (
+              providerLink(eff) +
+              '<span class="small">Tier ' +
+              (m.active_tier || 1) +
+              " of " +
+              tiers.length +
+              (standby.length ? " · standby: " + esc(standby.join(", ")) : "") +
+              "</span>"
+            );
+          }
+          return providerLink(eff);
+        }
+        function rankedTiersMarkup(m) {
+          const tiers = m.ranked_routes || [];
+          if (tiers.length <= 1) return "";
+          return (
+            '<div class="small" style="margin:6px 0 10px">Ranked order: ' +
+            tiers
+              .map((r) => {
+                const state = r.active
+                  ? pill(m.on_fallback ? "warn" : "ok", "active")
+                  : r.state === "ready"
+                    ? '<span class="muted">standby</span>'
+                    : pill(
+                        r.state === "cost_limit_block" ? "bad" : "warn",
+                        fallbackReasonLabel(r.state) +
+                          (r.until_ts ? " until " + clock(r.until_ts) : ""),
+                      );
+                return (
+                  "<strong>" +
+                  r.tier +
+                  ".</strong> " +
+                  providerLink(r.provider) +
+                  " (" +
+                  state +
+                  ")"
+                );
+              })
+              .join(" → ") +
+            "</div>"
+          );
+        }
         function renderOverview() {
           const ps = providers(),
             ms = models();
+          const usageByModel = new Map(
+            (cache.modelUsage?.by_catalog_model || cache.overviewUsage?.by_catalog_model || []).map(
+              (u) => [u.model, u.requests || 0],
+            ),
+          );
           const items = [];
+          for (const fb of cache.models?.active_fallbacks || []) {
+            const sorted = [...(fb.models || [])].sort(
+              (a, b) =>
+                (usageByModel.get(b) || 0) - (usageByModel.get(a) || 0) ||
+                a.localeCompare(b),
+            );
+            const shown = sorted.slice(0, 3).map(modelLink).join(", ");
+            const more = sorted.length > 3 ? " +" + (sorted.length - 3) + " more" : "";
+            items.push(
+              "<li><strong>Fallback active: " +
+                esc(fb.from_provider) +
+                " → " +
+                esc(fb.to_provider) +
+                '</strong><p class="small">' +
+                esc(
+                  fallbackReasonLabel(fb.reason) +
+                    (fb.until_ts ? " until " + clock(fb.until_ts) : "") +
+                    (fb.policy_id ? " (" + fb.policy_id + ")" : ""),
+                ) +
+                (shown ? ". Models: " + shown + esc(more) + "." : ".") +
+                "</p>" +
+                button("data-open-provider", fb.from_provider, "Inspect " + fb.from_provider) +
+                " · " +
+                button("data-open-provider", fb.to_provider, "Inspect " + fb.to_provider) +
+                "</li>",
+            );
+          }
           for (const p of ps.filter(
             (p) => associatedModels(p).length && p.issues?.length,
           ))
@@ -6450,20 +6565,29 @@ _ADMIN_HTML = r"""
             (usage?.by_catalog_model || [])
               .filter((g) => g.cost_usd > 0)
               .slice(0, 5)
-              .map(
-                (g) =>
+              .map((g) => {
+                const m = g.in_catalog ? findModel(g.model) : null;
+                const routeCell = m
+                  ? liveConnectionCell(m, modelPools(m))
+                  : '<span class="muted">' +
+                    esc((g.providers || []).join(", ") || "—") +
+                    "</span>";
+                return (
                   "<tr><td>" +
                   usageModelCell(g) +
+                  '</td><td data-label="Routing now">' +
+                  routeCell +
                   '</td><td class="num" data-label="Requests">' +
                   num(g.requests) +
                   '</td><td class="num" data-label="Known cost">' +
                   cost(g.cost_usd) +
                   '</td><td data-label="Share of cost">' +
                   share(g.cost_usd, total) +
-                  "</td></tr>",
-              )
+                  "</td></tr>"
+                );
+              })
               .join("") ||
-            '<tr class="empty"><td colspan="4">' +
+            '<tr class="empty"><td colspan="5">' +
               (usage
                 ? "No known cost in the last 7 days."
                 : "Usage not loaded.") +
@@ -6848,7 +6972,8 @@ _ADMIN_HTML = r"""
                   .includes(q)) &&
               (!loc || locality(m) === loc) &&
               (!provider ||
-                (m.declared_providers || [m.provider]).includes(provider)) &&
+                (m.declared_providers || [m.provider]).includes(provider) ||
+                m.effective_provider === provider) &&
               (!cap || (cap === "vision" ? m.vision : m.tools === true)) &&
               (!used || !usage || usage.has(modelName(m)) === (used === "used")),
           );
@@ -6858,7 +6983,13 @@ _ADMIN_HTML = r"""
             requests: (m) => u(m)?.requests || 0,
             cost: (m) => u(m)?.cost_usd || 0,
           }[sort];
-          if (by) rows.sort((a, b) => by(b) - by(a));
+          if (by)
+            rows.sort(
+              (a, b) =>
+                by(b) - by(a) ||
+                (u(b)?.cost_usd || 0) - (u(a)?.cost_usd || 0) ||
+                modelName(a).localeCompare(modelName(b)),
+            );
           else if (sort === "name")
             rows.sort((a, b) => modelName(a).localeCompare(modelName(b)));
           const usageCell = (value) =>
@@ -6889,11 +7020,7 @@ _ADMIN_HTML = r"""
                   '</span></td><td data-label="Location">' +
                   esc(locality(m)) +
                   '</td><td data-label="Connection">' +
-                  (groups.length
-                    ? groups
-                        .map((g) => button("data-show-pool", g.id, g.id))
-                        .join(" ")
-                    : providerLink(m.provider)) +
+                  liveConnectionCell(m, groups) +
                   '</td><td data-label="Status">' +
                   modelStatus(m) +
                   '</td><td data-label="Last used">' +
@@ -8891,9 +9018,11 @@ _ADMIN_HTML = r"""
                 ? "<p>Routing group: " +
                   esc(m.pool) +
                   ". Workspace details are unavailable; refresh routing data.</p>"
-                : "<p>Direct connection: " +
-                  providerLink(m.configured_provider || m.provider) +
-                  '</p><p class="small">Configuration readiness does not verify upstream availability.</p>') +
+                : "<p>Active connection: " +
+                  liveConnectionCell(m, []) +
+                  '</p>' +
+                  rankedTiersMarkup(m) +
+                  '<p class="small">Configuration readiness does not verify upstream availability.</p>') +
             '<div class="kv-grid">' +
             kv(
               "Upstream model ID",
