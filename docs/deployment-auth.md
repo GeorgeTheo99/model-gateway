@@ -298,7 +298,8 @@ empty means do not send a video. Neither `vision` (images) nor `modality: video`
 
 These use a profile's vision route if present. Set
 `model_gateway.video_provider` to the discovered `owned_by` to refuse a provider
-change between discovery and submission (409). Unsupported transports return
+change between discovery and submission (409), including on a frame-only Chat
+Completions review. Unsupported transports return
 400. A video request never retries on a different model or provider. The
 gateway does not fetch, transcode or store a copy of the clip.
 

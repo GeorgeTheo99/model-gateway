@@ -1640,6 +1640,12 @@ def _strip_reasoning_controls(req: dict) -> None:
             req.pop("chat_template_kwargs", None)
 
 
+def _video_pin(body: dict) -> str | None:
+    """Also sent on a frame-only review. Keep the same provider even without inline video."""
+    controls = body.get("model_gateway")
+    return controls.get("video_provider") if isinstance(controls, dict) else None
+
+
 def _chat_videos(body: dict) -> list[dict]:
     return [
         part for message in body.get("messages") or []
@@ -1672,11 +1678,12 @@ def _responses_video(body: dict) -> bool:
 
 def _prepare_video(request: Request, body: dict, info, kind: str):
     """Fail before any lossy translation or retry on another route. Never fetch a video here."""
-    controls = body.get("model_gateway")
-    expected = controls.get("video_provider") if isinstance(controls, dict) else None
+    expected = _video_pin(body)
     if expected is not None and expected != catalog.canonical_provider(info.provider):
         return _error_openai(409, "invalid_request_error", "Video provider changed. Refresh model discovery.")
-    if getattr(info, "video_input", "") != kind or info.protocol != "openai":
+    if kind == "frames" and not info.vision:
+        return _error_openai(400, "invalid_request_error", "This route does not accept video frames.")
+    if kind != "frames" and (getattr(info, "video_input", "") != kind or info.protocol != "openai"):
         return _error_openai(400, "invalid_request_error", "This route does not accept that video input.")
     request.state.disable_model_fallback = True
     request.state.pool_ctx = None
@@ -3742,7 +3749,8 @@ async def chat_completions(request: Request):
     requested = body.get("model")
     model = _redirect_retired_model(request, body, plan=True)
     resolved = getattr(request.state, "base_route", None)
-    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved and not videos else None
+    pinned = _video_pin(body) is not None or bool(videos)
+    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved and not pinned else None
     response = await _serve_chat_completions(request, body, model)
     if fallback_body is not None:
         retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=True)
@@ -3818,7 +3826,9 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
         if model_error is not None:
             return model_error
     info = _resolve_for(request, model)
-    if not info and _chat_videos(body):
+    videos = _chat_videos(body)
+    pinned = _video_pin(body) is not None or bool(videos)
+    if not info and pinned:
         return _error_openai(404, "invalid_request_error", "No verified video route is available.")
     if not inbound_source and not info:
         forwarded = await _forward_imported_if_known(request, "/v1/chat/completions", body)
@@ -3851,8 +3861,8 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
     cost_error = _cost_limit_error(info, request, _error_openai)
     if cost_error is not None:
         return cost_error
-    if _chat_videos(body):
-        error = _prepare_video(request, body, info, "video_url")
+    if pinned:
+        error = _prepare_video(request, body, info, "video_url" if videos else "frames")
         if error is not None:
             return error
     _, image_error = _prepare_images(body, model, info, "/v1/chat/completions", _error_openai)

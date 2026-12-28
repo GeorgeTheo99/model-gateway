@@ -84,6 +84,25 @@ def test_video_fails_closed_for_unverified_routes_and_alternate_representations(
     ]}).status_code == 404
 
 
+def test_a_frame_only_review_also_honors_the_provider_pin(monkeypatch):
+    _route(monkeypatch, "openrouter", "")
+    body = _chat(provider="google")
+    body["messages"][0]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAECAw=="}}]
+    assert client.post("/v1/chat/completions", json=body).status_code == 409
+    body["model_gateway"]["video_provider"] = "openrouter"
+
+    async def capture(endpoint, body, headers, **kwargs):
+        assert kwargs["request"].state.disable_model_fallback
+        assert not kwargs["request"].state.pool_ctx
+        assert body["provider"] == {"zdr": True, "allow_fallbacks": False}
+        assert "model_gateway" not in body
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(server, "_passthrough_sync", capture)
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.json() == {"ok": True}
+
+
 def test_private_video_disables_router_fallbacks(monkeypatch):
     _route(monkeypatch, "openrouter", "video_url")
     assert client.post("/v1/chat/completions", json={**_chat(), "models": ["other"]}).status_code == 400
