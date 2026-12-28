@@ -577,6 +577,24 @@ def test_image_request_uses_the_profile_vision_route(monkeypatch):
     assert captured == {"model": "local-vision", "provider": "omlx"}
 
 
+def test_video_uses_the_profile_vision_route(monkeypatch):
+    _configure(monkeypatch, models=[{
+        "name": "local-video", "provider": "omlx", "omlx_id": "local-video-native",
+        "vision": True, "video_input": "video_url", "pricing_status": "unmetered",
+    }])
+    assert _register(_manifest(vision="local-video")).status_code == 200
+
+    async def capture(endpoint, body, headers, **kwargs):
+        return server.JSONResponse({"model": body["model"], "part": body["messages"][0]["content"][0]})
+
+    monkeypatch.setattr(server, "_passthrough_sync", capture)
+    part = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}
+    response = client.post("/v1/chat/completions", headers=_headers(), json={
+        "model": "profile:ha/automatic-local", "messages": [{"role": "user", "content": [part]}],
+    })
+    assert response.json() == {"model": "local-video-native", "part": part}
+
+
 def test_profile_without_vision_route_sends_images_to_text_route_as_notes(monkeypatch):
     _configure(monkeypatch)
     assert _register().status_code == 200

@@ -103,6 +103,7 @@ class ProviderInfo:
     vision: bool = False  # authoritative: True if the model can natively handle image inputs
     pricing: dict = None  # $/Mtok: input, output, cache_read?, cache_write?, cache_write_1h?, reasoning?
     modality: str = "chat"  # one of catalog.MODALITIES (docs/adr/0004-local-image-and-video-generation.md)
+    video_input: str = ""  # video_url (Chat) or video_read (Responses, client execution)
 
 
 _config: dict | None = None
@@ -1519,6 +1520,7 @@ def route_info(entry: dict, model_id: str, provider: str, config: dict) -> Provi
         vision=bool(entry.get("vision", False)),
         pricing=entry.get("pricing"),
         modality=catalog.modality(entry),
+        video_input=catalog.video_input(entry, catalog.canonical_provider(provider)) if protocol == "openai" else "",
     )
 
 
@@ -1587,6 +1589,9 @@ def effective_model_inventory() -> list[dict]:
         row["declared_providers"] = _pool_members(row, config)
         row["candidate_providers"] = _configured_pool_members(row, config)
         row["effective_provider"] = availability.get("provider") or row["declared_providers"][0]
+        if row.get("video_input"):
+            # Account for the actual endpoint protocol, including owner overrides.
+            row["video_input"] = route_info(entry, name, row["effective_provider"], config).video_input
         result.append(row)
     return result
 

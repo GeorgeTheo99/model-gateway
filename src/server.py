@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from src.admin import router as admin_router
 from src.auth import require_client_auth, require_consumer_auth, validate_credential_separation
-from src.errors import upstream_error, upstream_error_openai
+from src.errors import safe_media_error, upstream_error, upstream_error_openai
 from src.providers import effective_model_inventory, list_available_models, list_models as list_routable_models, model_availability, pricing_for, pricing_status_for, provider_quirks, resolve, retirement_redirect, base_model_route, snapshot_registry as snapshot_provider_registry
 from src.upstream import (
     PoolContext,
@@ -1640,6 +1640,72 @@ def _strip_reasoning_controls(req: dict) -> None:
             req.pop("chat_template_kwargs", None)
 
 
+def _chat_videos(body: dict) -> list[dict]:
+    return [
+        part for message in body.get("messages") or []
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"] if isinstance(part, dict) and (
+            part.get("type") == "video_url" or (_image_url_value(part) or "")[:11].lower().startswith("data:video/")
+        )
+    ]
+
+
+def _responses_video(body: dict) -> bool:
+    """Detect video reads before an incompatible translation can silently discard them."""
+    if isinstance(body.get("tools"), list) and any(
+        isinstance(tool, dict) and tool.get("type") == "video_read" for tool in body["tools"]
+    ):
+        return True
+    for item in body.get("input") if isinstance(body.get("input"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") in ("video_metadata_call_output", "video_read_call_output"):
+            return True
+        if isinstance(item.get("content"), list) and any(
+            isinstance(p, dict) and (p.get("type") in ("input_video_reference", "input_video")
+                                     or (_image_url_value(p) or "")[:11].lower().startswith("data:video/"))
+            for p in item["content"]
+        ):
+            return True
+    return False
+
+
+def _prepare_video(request: Request, body: dict, info, kind: str):
+    """Fail before any lossy translation or retry on another route. Never fetch a video here."""
+    controls = body.get("model_gateway")
+    expected = controls.get("video_provider") if isinstance(controls, dict) else None
+    if expected is not None and expected != catalog.canonical_provider(info.provider):
+        return _error_openai(409, "invalid_request_error", "Video provider changed. Refresh model discovery.")
+    if getattr(info, "video_input", "") != kind or info.protocol != "openai":
+        return _error_openai(400, "invalid_request_error", "This route does not accept that video input.")
+    request.state.disable_model_fallback = True
+    request.state.pool_ctx = None
+    request.state.spot_fallback = None
+    if info.provider == "openrouter":
+        if "models" in body or "route" in body:
+            return _error_openai(400, "invalid_request_error", "Video needs a single model route.")
+        routing = body.get("provider")
+        body["provider"] = {**(routing if isinstance(routing, dict) else {}), "allow_fallbacks": False}
+    if kind == "video_url":
+        for part in _chat_videos(body):
+            video = part.get("video_url")
+            url = video.get("url") if isinstance(video, dict) else _image_url_value(part)
+            try:
+                if not isinstance(url, str) or not re.match(r"data:video/[a-zA-Z0-9.+-]{1,48};base64,", url):
+                    raise ValueError
+                if not base64.b64decode(url.split(",", 1)[1], validate=True):
+                    raise ValueError
+            except ValueError:
+                return _error_openai(400, "invalid_request_error", "Expected an inline video data URL.")
+            # Google's OpenAI endpoint takes inline video under image_url; others take video_url.
+            if _is_google_provider(info):
+                part.clear()
+                part.update(type="image_url", image_url={"url": url})
+            elif part.get("type") != "video_url" or not isinstance(video, dict):
+                return _error_openai(400, "invalid_request_error", "Use a video_url part for video.")
+    return None
+
+
 def _image_count(payload: dict) -> int:
     """Count image blocks in a Chat-shaped payload."""
     count = 0
@@ -2261,14 +2327,14 @@ def _sse_error_from_line(line: str) -> str | None:
         return None
     error = data.get("error")
     if isinstance(error, dict):
-        return str(error.get("message") or error.get("type") or "upstream stream error")[:500]
+        return safe_media_error(str(error.get("message") or error.get("type") or "upstream stream error")[:500])
     if data.get("type") == "error":
-        return str(data.get("message") or error or data.get("code") or "upstream stream error")[:500]
+        return safe_media_error(str(data.get("message") or error or data.get("code") or "upstream stream error")[:500])
     response = data.get("response")
     if data.get("type") == "response.failed" and isinstance(response, dict):
         response_error = response.get("error")
         if isinstance(response_error, dict):
-            return str(response_error.get("message") or response_error.get("code") or "response failed")[:500]
+            return safe_media_error(str(response_error.get("message") or response_error.get("code") or "response failed")[:500])
     return None
 
 
@@ -2581,7 +2647,7 @@ def _nonnegative_catalog_int(value: object) -> int:
 
 # Optional row fields a client asks for with ``?include=``; older clients keep exact rows.
 CANONICAL_OPTIONAL_FIELDS = ("display_name", "zero_data_retention", "family", "base_model", "local_install",
-                             "modality", "thinking_tiers", "recommendations")
+                             "modality", "thinking_tiers", "recommendations", "video_input")
 
 
 def _canonical_includes(request: Request) -> frozenset[str]:
@@ -2652,6 +2718,8 @@ def _canonical_model_rows(inventory: list[dict], include: frozenset[str] = froze
             row["local_install"] = "on_demand" if model.get("local_install") == "on_demand" else ""
         if "modality" in include:
             row["modality"] = catalog.modality(model)
+        if "video_input" in include:
+            row["video_input"] = catalog.video_input(model, owner)
         rows.append(row)
     return rows
 
@@ -2684,6 +2752,10 @@ def _label_by_serving_route(rows: list[dict], request: Request) -> None:
         row["owned_by"] = catalog.canonical_provider(served.get("effective_provider") or served.get("provider") or "")
         if "display_name" in row:
             row["display_name"] = _bounded_catalog_string(served.get("display_name"), limit=80) or row["display_name"]
+        if "video_input" in row:
+            row["video_input"] = catalog.video_input(served, row["owned_by"])
+        if "zero_data_retention" in row:
+            row["zero_data_retention"] = row["owned_by"] in catalog.LOCAL_PROVIDERS or served.get("zdr") is True
 
 
 def _on_demand_inventory() -> list[dict]:
@@ -3254,12 +3326,13 @@ async def create_response(request: Request):
         return _error_openai(400, "invalid_request_error", "Invalid JSON body")
 
     profile_vision_body = responses_to_chat(body, warn_missing_signatures=False)
+    video_read = _responses_video(body)
     profile_error = _prepare_profile_execution(
         request,
         "/v1/responses",
         body,
         protocol="openai_responses",
-        has_image=_payload_has_image(profile_vision_body) or _payload_has_unsupported_image_file(profile_vision_body),
+        has_image=video_read or _payload_has_image(profile_vision_body) or _payload_has_unsupported_image_file(profile_vision_body),
     )
     if profile_error is not None:
         return profile_error
@@ -3269,7 +3342,7 @@ async def create_response(request: Request):
     requested = body.get("model")
     model = _redirect_retired_model(request, body, plan=True)
     resolved = getattr(request.state, "base_route", None)
-    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved else None
+    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved and not video_read else None
     response = await _serve_responses(request, body, model)
     if fallback_body is not None:
         retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=True)
@@ -3287,6 +3360,9 @@ async def _serve_responses(request: Request, body: dict, model: str):
         if model_error is not None:
             return model_error
     info = _resolve_for(request, model)
+    video_read = _responses_video(body)
+    if video_read and not info:
+        return _error_openai(404, "invalid_request_error", "No verified video route is available.")
     if not inbound_source and not info:
         forwarded = await _forward_imported_if_known(request, "/v1/responses", body)
         if forwarded is not None:
@@ -3306,6 +3382,12 @@ async def _serve_responses(request: Request, body: dict, model: str):
     cost_error = _cost_limit_error(info, request, _error_openai)
     if cost_error is not None:
         return cost_error
+    if video_read:
+        error = _prepare_video(request, body, info, "video_read")
+        if error is not None:
+            return error
+        if info.provider == "openrouter":
+            apply_openrouter_routing(body, info.quirks)
     _inject_responses_instruction(body, info.system_instruction)
     _strip_gateway_controls(body)
     if info.provider == chatgpt_auth.PROVIDER:
@@ -3332,7 +3414,7 @@ async def _serve_responses(request: Request, body: dict, model: str):
     # gpt-6-astra) take the same native path: their upstream rejects function
     # tools with reasoning on /chat/completions, so do not translate
     # Responses+tools requests down to Chat Completions.
-    if info.provider == "openai" or getattr(info, "api_style", "") == "open_responses":
+    if info.provider == "openai" or getattr(info, "api_style", "") == "open_responses" or video_read:
         if not info.vision:
             _omit_responses_images(body)
         body["model"] = info.provider_model_id
@@ -3644,12 +3726,13 @@ async def chat_completions(request: Request):
             content={"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}},
         )
 
+    videos = _chat_videos(body)
     profile_error = _prepare_profile_execution(
         request,
         "/v1/chat/completions",
         body,
         protocol="openai_chat",
-        has_image=_payload_has_image(body) or _payload_has_unsupported_image_file(body),
+        has_image=bool(videos) or _payload_has_image(body) or _payload_has_unsupported_image_file(body),
     )
     if profile_error is not None:
         return profile_error
@@ -3659,7 +3742,7 @@ async def chat_completions(request: Request):
     requested = body.get("model")
     model = _redirect_retired_model(request, body, plan=True)
     resolved = getattr(request.state, "base_route", None)
-    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved else None
+    fallback_body = copy.deepcopy({**body, "model": requested}) if resolved and not videos else None
     response = await _serve_chat_completions(request, body, model)
     if fallback_body is not None:
         retry_model = _retry_after_base_route_exhausted(request, fallback_body, resolved, response, plan=True)
@@ -3735,6 +3818,8 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
         if model_error is not None:
             return model_error
     info = _resolve_for(request, model)
+    if not info and _chat_videos(body):
+        return _error_openai(404, "invalid_request_error", "No verified video route is available.")
     if not inbound_source and not info:
         forwarded = await _forward_imported_if_known(request, "/v1/chat/completions", body)
         if forwarded is not None:
@@ -3766,6 +3851,10 @@ async def _serve_chat_completions(request: Request, body: dict, model: str):
     cost_error = _cost_limit_error(info, request, _error_openai)
     if cost_error is not None:
         return cost_error
+    if _chat_videos(body):
+        error = _prepare_video(request, body, info, "video_url")
+        if error is not None:
+            return error
     _, image_error = _prepare_images(body, model, info, "/v1/chat/completions", _error_openai)
     if image_error:
         return image_error
@@ -4292,7 +4381,7 @@ async def _passthrough_stream(endpoint: str, body: dict, headers: dict, provider
                     if error_chunk is not None:
                         log.warning(
                             "Provider stream finish_reason=error for %s on %s (attempt %d, output_sent=%s): %s",
-                            body.get("model"), served_provider or "?", attempt + 1, committed or has_output, error_chunk[:2000],
+                            body.get("model"), served_provider or "?", attempt + 1, committed or has_output, safe_media_error(error_chunk[:2000]),
                         )
                         if not (committed or has_output) and attempt < STREAM_FINISH_ERROR_RETRIES:
                             errored = True
@@ -4332,7 +4421,7 @@ async def _passthrough_stream(endpoint: str, body: dict, headers: dict, provider
                     )
                 if resp.status_code != 200:
                     err_body = (await resp.aread()).decode(errors="replace")
-                    log.warning("Provider stream retry failed with HTTP %s: %s", resp.status_code, err_body[:500])
+                    log.warning("Provider stream retry failed with HTTP %s: %s", resp.status_code, safe_media_error(err_body[:500]))
                     yield _stream_error_event(f"Provider stream retry failed with HTTP {resp.status_code}")
                     return
             for call in calls.values():

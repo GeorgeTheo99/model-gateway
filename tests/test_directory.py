@@ -136,6 +136,18 @@ def test_routes_are_named_after_the_lab_model_with_provider_suffixes(corrections
     assert direct.line == "anthropic/claude z" and gemini.line == "google/gemini x"
 
 
+def test_video_input_requires_a_working_transport_not_just_images(corrections):
+    for provider, name in [("google", "gemini-4-neon"), ("openrouter", "google/gemini-4-neon"),
+                           ("moonshotai", "kimi-k3")]:
+        image = _model(name)
+        assert not _map(corrections, provider, image).row.get("video_input")
+        image["modalities"]["input"].append("video")
+        assert _map(corrections, provider, image).row["video_input"] == "video_url"
+    for provider, name in [("openai", "gpt-6.3-astra"), ("openrouter", "openai/gpt-6.3-astra")]:
+        assert _map(corrections, provider, _model(name)).row["video_input"] == "video_read"
+    assert not _map(corrections, "openai", _model("gpt-6.2-sol")).row.get("video_input")
+
+
 def test_models_that_cannot_be_offered_say_why(corrections):
     assert _map(corrections, "openai", _model("old", status="deprecated")).skipped == "deprecated"
     assert _map(corrections, "openai", _model("free", cost={})).skipped == "no_price"

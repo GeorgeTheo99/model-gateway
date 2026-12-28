@@ -64,6 +64,20 @@ ENABLED_THINKING_LEVELS = THINKING_LEVELS[1:]
 _THINKING_MODES = {"", "optional", "always"}
 
 
+def video_input(entry: dict, provider: str) -> str:
+    """Native video understanding wire format, not vision or video generation."""
+    if modality(entry) != "chat" or entry.get("protocol", "openai") != "openai":
+        return ""
+    kind = entry.get("video_input")
+    if kind == "video_read" and provider in {"openai", "openrouter"}:
+        return kind
+    if (kind == "video_url" and provider not in {"", "openai", "chatgpt", "anthropic", "model_gateway"}
+            and (provider != "google" or entry.get("vision") is True)
+            and entry.get("api_style") != "open_responses"):
+        return kind
+    return ""
+
+
 def _canonical_thinking_mode(entry: dict) -> str:
     """Map legacy no-thinking spellings to the canonical empty mode."""
     thinking = entry.get("thinking", "")
@@ -234,6 +248,8 @@ def validate_client_metadata(entry: dict) -> None:
         raise ValueError(
             f"model {name!r} display_name must be printable text of 1-{_DISPLAY_NAME_MAX} characters"
         )
+    if entry.get("video_input", "") not in ("", "video_url", "video_read"):
+        raise ValueError(f"model {name!r} video_input must be video_url, video_read or empty")
     zdr = entry.get("zdr")
     if zdr is not None and not isinstance(zdr, bool):
         raise ValueError(f"model {name!r} zdr must be true or false")

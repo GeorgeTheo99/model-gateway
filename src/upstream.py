@@ -31,6 +31,7 @@ from src.circuit import (
     record_success,
     wait_for_recovery,
 )
+from src.errors import safe_media_error
 from src.model_fallback import fallback_after_error
 from src.providers import (
     clear_provider_credits_exhausted,
@@ -347,7 +348,7 @@ async def _retry_post(
                 probe_request = False
 
             if circuit and _is_circuit_breaker_status(resp.status_code):
-                record_failure(circuit, resp.status_code, resp.text[:200])
+                record_failure(circuit, resp.status_code, safe_media_error(resp.text[:200]))
 
             if provider == "google" and is_google_credits_exhausted(resp.status_code, resp.text):
                 return resp

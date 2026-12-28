@@ -282,6 +282,26 @@ cloud models whose catalog entry declares `zdr: true`. `family` and
 with `owned_by` (the route's provider) a client can show one row per model
 and let the user pick the provider.
 
+### Native video input
+
+Request `?include=video_input` to learn the serving route's transport. Missing or
+empty means do not send a video. Neither `vision` (images) nor `modality: video`
+(generation) implies video understanding.
+
+- `video_url`: in a Chat Completions user message, send a part
+  `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,…"}}`.
+  The gateway adapts this for Google's OpenAI endpoint. The complete JSON body
+  must fit the gateway's 64,000,000-byte limit and any lower provider limit.
+- `video_read`: use Responses with a client-executed `video_read` tool and
+  `input_video_reference`. Keep the video locally and answer metadata/read
+  requests with only the requested frames and audio. This is not a Files upload.
+
+These use a profile's vision route if present. Set
+`model_gateway.video_provider` to the discovered `owned_by` to refuse a provider
+change between discovery and submission (409). Unsupported transports return
+400. A video request never retries on a different model or provider. The
+gateway does not fetch, transcode or store a copy of the clip.
+
 ## Federation peer auth
 
 Federation authentication is separate from ordinary client/admin auth and is

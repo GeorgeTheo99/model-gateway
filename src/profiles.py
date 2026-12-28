@@ -311,7 +311,7 @@ def _fallback_target(entry: dict, inventory: dict[str, dict]) -> str | None:
 # Request-shaping fields a spot route must share with the route it is a tier of, so the
 # prepared request is valid for both and a fallback changes nothing but the model id.
 _SPOT_MATCH_FIELDS = (
-    "provider", "thinking", "thinking_format", "thinking_levels", "quirks", "vision", "api_style",
+    "provider", "thinking", "thinking_format", "thinking_levels", "quirks", "vision", "video_input", "api_style",
     "system_instruction", "context", "max_output_tokens", "zdr",
 )
 

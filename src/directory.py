@@ -699,6 +699,10 @@ def map_model(dev_provider: str, model: dict, snapshot: dict, corrections: Corre
         "pricing": pricing,
         "desc": f"{lab_name} via {facts['display_name']} (models.dev)",
     }
+    # Only advertise transports that take private inline bytes. A provider may list
+    # "video" for a hosted file or public URL alone, which isn't the same capability.
+    if provider in {"google", "openrouter", "moonshot"} and "video" in (model["modalities"].get("input") or []):
+        row["video_input"] = "video_url"
     if thinking:
         row["thinking"], row["thinking_levels"] = thinking, levels
     if facts.get("thinking_format") and thinking:

@@ -115,6 +115,12 @@ rules:
     extended_cache_write: 2.0
   - match: {provider: openai}
     extended_cache_write: 2.5
+  # Astra reads frames/audio by requesting intervals from the client, not as an inline
+  # modality. The ChatGPT plan's translation supports function tools only.
+  - match: {provider: openai, id: gpt-6.3-astra}
+    set: {video_input: video_read}
+  - match: {provider: openrouter, id: openai/gpt-6.3-astra}
+    set: {video_input: video_read}
   # With no reasoning effort sent these reason not at all, so they take temperature and top_p;
   # gpt-5.5 and later reason by default and refuse them (checked live 2026-12-01).
   - match: {provider: openai, id: gpt-5.1}

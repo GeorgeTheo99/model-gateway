@@ -9,6 +9,7 @@ overflows so clients get an actionable 400 instead of an opaque 502.
 
 import json
 import logging
+import re
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -28,6 +29,13 @@ _CONTEXT_OVERFLOW_MARKERS = (
     "reduce the length",
     "string too long",
 )
+
+
+def safe_media_error(detail: str) -> str:
+    """A provider sometimes echoes a rejected data URL. Never log it or put it in the ledger."""
+    if re.search(r"data:(?:image|video|audio)/|;base64,|[a-zA-Z0-9+/=_-]{128}", detail, re.IGNORECASE):
+        return "Upstream error (inline media omitted)"
+    return detail
 
 
 def _unwrap_error_message(value) -> str:
@@ -187,7 +195,7 @@ def upstream_error(resp: httpx.Response, body_text: str, provider_label: str = "
 def upstream_error_openai(resp: httpx.Response, body_text: str, provider_label: str = "Provider") -> JSONResponse:
     """Like :func:`upstream_error` but emits the OpenAI ``{"error": {...}}``
     envelope for OpenAI-shaped passthrough routes."""
-    message = _extract_upstream_error_message(resp, body_text)
+    message = safe_media_error(_extract_upstream_error_message(resp, body_text))
 
     if _is_context_overflow(resp.status_code, message):
         log.warning("Context overflow (openai shape) from %s (status=%s): %s", provider_label, resp.status_code, message)
